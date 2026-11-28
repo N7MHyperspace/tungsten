@@ -1,0 +1,21 @@
+# ninja log v7
+11	216	8175879185558494	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-mkdir	b156093e255b07b2
+11	216	8175879185558494	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-mkdir	b156093e255b07b2
+218	26663	8175879450022230	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-download	5edbfc780ae67adc
+218	26663	8175879450022230	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-download	5edbfc780ae67adc
+26664	27155	8175879450187778	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-update	f7f3cc06e7fe3468
+26664	27155	8175879450187778	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-update	f7f3cc06e7fe3468
+27155	27341	8175879456837292	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-patch	ce3b5c19c226fb8a
+27155	27341	8175879456837292	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-patch	ce3b5c19c226fb8a
+27342	27583	8175879459258431	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-configure	37a88339c26961d
+27342	27583	8175879459258431	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-configure	37a88339c26961d
+27584	27765	8175879461070760	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-build	2231a11549219210
+27584	27765	8175879461070760	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-build	2231a11549219210
+27766	27938	8175879462806300	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-install	ce0e74852e5a7a6f
+27766	27938	8175879462806300	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-install	ce0e74852e5a7a6f
+27939	28118	8175879464603187	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-test	a5a42486aa3eaf84
+27939	28118	8175879464603187	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-test	a5a42486aa3eaf84
+28119	28375	8175879467166745	CMakeFiles/flecs-populate-complete	491f309e5365c091
+28119	28375	8175879467166745	flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-done	491f309e5365c091
+28119	28375	8175879467166745	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/CMakeFiles/flecs-populate-complete	491f309e5365c091
+28119	28375	8175879467166745	C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-done	491f309e5365c091

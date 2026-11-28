@@ -1,0 +1,10 @@
+{
+	"InstallScripts" : 
+	[
+		"C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/cmake_install.cmake",
+		"C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/box2d-build/cmake_install.cmake",
+		"C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/box2d-build/src/cmake_install.cmake",
+		"C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

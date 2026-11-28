@@ -1,0 +1,14 @@
+# Target labels
+ flecs-populate
+# Source files and their labels
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/CMakeFiles/flecs-populate
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/CMakeFiles/flecs-populate.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/CMakeFiles/flecs-populate-complete.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-build.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-configure.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-download.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-install.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-mkdir.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-patch.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-test.rule
+C:/Users/valen/Desktop/rectangle_wa/out/build/x64-Debug/_deps/flecs-subbuild/flecs-populate-prefix/src/flecs-populate-stamp/flecs-populate-update.rule
