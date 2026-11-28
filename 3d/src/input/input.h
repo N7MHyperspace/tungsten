@@ -16,6 +16,7 @@
  *                      physical Q (A on AZERTY).
  *   Left button        pointer events for the application (drag
  *                      springs), reported only while not looking.
+ *   Other keys         reported to the application while not looking.
  *
  * Keys are read by physical position (scancodes), so the layout of
  * the keyboard does not matter.
@@ -29,12 +30,15 @@ typedef struct
     void (*pointer_move)(void *context, float x, float y);
     void (*pointer_up)(void *context, float x, float y);
 
-} PointerHandler;
+    /* A key was pressed (SDL scancode); not called while looking. */
+    void (*key_down)(void *context, int scancode);
+
+} InputHandler;
 
 typedef struct
 {
     SDL_Window *window;
-    PointerHandler pointer;
+    InputHandler pointer;
 
     bool quit;              /* the window was closed                  */
     bool looking;           /* right button held                      */
@@ -50,7 +54,7 @@ typedef struct
 
 } Input;
 
-void input_init(Input *input, SDL_Window *window, PointerHandler pointer);
+void input_init(Input *input, SDL_Window *window, InputHandler handler);
 
 /* Drains the SDL event queue and updates the state for this frame. */
 void input_process(Input *input);

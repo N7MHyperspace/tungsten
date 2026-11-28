@@ -10,6 +10,29 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 # --------------------------------------------------
+# Physics library (pure C: no SDL, no OpenGL)
+# --------------------------------------------------
+
+add_library(tungsten_physics STATIC
+    src/physics/material.c
+    src/physics/contact_model.c
+    src/physics/tetmesh.c
+    src/physics/neohookean.c
+    src/physics/world.c
+    src/physics/collision.c
+    src/physics/incremental.c
+    src/physics/solver_xpbd.c
+    src/physics/solver_implicit.c
+    src/physics/solver_vbd.c
+)
+
+target_include_directories(tungsten_physics PUBLIC src)
+
+if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+    target_link_libraries(tungsten_physics PUBLIC m)
+endif()
+
+# --------------------------------------------------
 # Application
 # --------------------------------------------------
 
@@ -22,10 +45,12 @@ add_executable(tungsten
     src/view/camera.c
     src/input/input.c
     src/world/room.c
+    src/world/scene.c
     src/audio/audio.c
 )
 
 target_include_directories(tungsten PRIVATE src)
+target_link_libraries(tungsten PRIVATE tungsten_physics)
 
 if(EMSCRIPTEN)
 
@@ -100,4 +125,9 @@ if(NOT EMSCRIPTEN)
     endif()
 
     add_test(NAME camera COMMAND camera_test)
+
+    add_executable(physics_test tests/physics_test.c)
+    target_link_libraries(physics_test PRIVATE tungsten_physics)
+
+    add_test(NAME physics COMMAND physics_test)
 endif()

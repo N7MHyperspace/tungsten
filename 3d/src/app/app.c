@@ -17,13 +17,22 @@
 #include "render/renderer.h"
 #include "view/camera.h"
 #include "world/room.h"
+#include "world/scene.h"
 
 #define DEFAULT_WIDTH 1280
 #define DEFAULT_HEIGHT 720
 
-/* Simulation: fixed step; never catch up more than this per frame. */
-#define FIXED_TIMESTEP (1.0 / 120.0)
+/*
+ * Simulation: fixed 60 Hz steps (solvers substep internally). At most
+ * MAX_STEPS_PER_FRAME per frame: if a solver is too slow for real
+ * time, the simulation slows down instead of freezing the page.
+ */
+#define FIXED_TIMESTEP (1.0 / 60.0)
+#define MAX_STEPS_PER_FRAME 2
 #define MAX_FRAME_TIME 0.1
+
+/* HUD refresh period, s. */
+#define HUD_PERIOD 0.25
 
 /* Browser: start without sound if audio does not run within this time. */
 #define AUDIO_START_TIMEOUT 3.0
@@ -57,11 +66,16 @@ typedef struct
     Room room;
 
     Mesh roomMesh;
-    Mesh propsMesh;
+    Scene scene;
+    bool sceneReady;
 
     Uint64 previousCounter;
     double accumulator;
     double simulationTime;
+
+    /* HUD */
+    double hudTime;
+    int hudFrames;
 
     /* Browser start gate. */
     bool startRequested;
@@ -252,25 +266,8 @@ static void update_starting(void)
 }
 
 /* ---------------------------------------------------------------- */
-/* Scene (placeholders until the physics library arrives)             */
+/* Scene                                                              */
 /* ---------------------------------------------------------------- */
-
-typedef struct
-{
-    Vec3 center;
-    Vec3 size;
-    Vec3 color;
-
-} PropDefinition;
-
-static const PropDefinition PROPS[] = {
-    {{-2.0f, 0.60f, -2.5f}, {0.50f, 1.20f, 0.50f}, {0.03f, 0.35f, 0.27f}}, /* wood     */
-    {{ 1.5f, 0.175f,-2.0f}, {1.00f, 0.35f, 0.60f}, {0.82f, 0.55f, 0.15f}}, /* aluminum */
-    {{ 0.0f, 0.40f, -3.5f}, {0.80f, 0.80f, 0.80f}, {0.79f, 0.04f, 0.06f}}, /* rubber   */
-    {{-0.5f, 0.25f, -1.0f}, {1.40f, 0.50f, 0.50f}, {0.06f, 0.20f, 0.34f}}, /* steel    */
-    {{ 2.5f, 0.30f, -3.5f}, {0.60f, 0.60f, 0.60f}, {0.91f, 0.36f, 0.12f}}, /* plastic  */
-    {{ 0.8f, 0.225f,-0.5f}, {0.30f, 0.45f, 0.30f}, {0.33f, 0.11f, 0.78f}}, /* glass    */
-};
 
 static bool build_scene(void)
 {
@@ -279,26 +276,34 @@ static bool build_scene(void)
     MeshBuilder builder;
 
     mesh_builder_init(&builder);
-
     room_build_mesh(&app.room, &builder);
     mesh_upload(&app.roomMesh, &builder);
-
-    mesh_builder_clear(&builder);
-
-    for (size_t i = 0; i < sizeof(PROPS) / sizeof(PROPS[0]); ++i)
-    {
-        mesh_builder_add_box(&builder, PROPS[i].center,
-                             vec3_scale(PROPS[i].size, 0.5f), PROPS[i].color);
-    }
-
-    mesh_upload(&app.propsMesh, &builder);
-
     mesh_builder_free(&builder);
 
-    /* Standing near the back wall, eyes at 1.7 m, looking at the props. */
+    if (!scene_init(&app.scene, &app.room))
+        return false;
+
+    app.sceneReady = true;
+
+    /* Standing near the back wall, eyes at 1.7 m, looking at the bodies. */
     camera_init(&app.camera, vec3(0.0f, 1.7f, 4.0f), 0.0f, tg_radians(-12.0f));
 
     return true;
+}
+
+/* Ray through a window position (pixels, origin top-left). */
+static void pointer_ray(float x, float y, Vec3 *origin, Vec3 *direction)
+{
+    int width;
+    int height;
+
+    SDL_GetWindowSize(app.window, &width, &height);
+
+    float aspect = (float)app.renderer.width / (float)app.renderer.height;
+    float screenX = 2.0f * x / (float)(width > 0 ? width : 1) - 1.0f;
+    float screenY = 1.0f - 2.0f * y / (float)(height > 0 ? height : 1);
+
+    camera_ray(&app.camera, aspect, screenX, screenY, origin, direction);
 }
 
 /* ---------------------------------------------------------------- */
@@ -354,18 +359,48 @@ static bool create_window(void)
 
 static void on_pointer_down(void *context, float x, float y)
 {
-    (void)context; (void)x; (void)y;
-    /* Drag springs: phase 2 (physics library). */
+    (void)context;
+
+    if (app.state != APP_RUNNING)
+        return;
+
+    Vec3 origin;
+    Vec3 direction;
+
+    pointer_ray(x, y, &origin, &direction);
+    scene_grab(&app.scene, origin, direction, camera_forward(&app.camera));
 }
 
 static void on_pointer_move(void *context, float x, float y)
 {
-    (void)context; (void)x; (void)y;
+    (void)context;
+
+    Vec3 origin;
+    Vec3 direction;
+
+    pointer_ray(x, y, &origin, &direction);
+    scene_drag(&app.scene, origin, direction);
 }
 
 static void on_pointer_up(void *context, float x, float y)
 {
     (void)context; (void)x; (void)y;
+
+    scene_release(&app.scene);
+}
+
+static void on_key_down(void *context, int scancode)
+{
+    (void)context;
+
+    switch (scancode)
+    {
+        case SDL_SCANCODE_1: scene_set_solver(&app.scene, PHYSICS_SOLVER_XPBD); break;
+        case SDL_SCANCODE_2: scene_set_solver(&app.scene, PHYSICS_SOLVER_IMPLICIT); break;
+        case SDL_SCANCODE_3: scene_set_solver(&app.scene, PHYSICS_SOLVER_VBD); break;
+        case SDL_SCANCODE_R: scene_reset(&app.scene); break;
+        default: break;
+    }
 }
 
 static bool app_init(void)
@@ -391,11 +426,12 @@ static bool app_init(void)
     if (!app.audioAvailable)
         SDL_Log("Audio unavailable: %s", SDL_GetError());
 
-    input_init(&app.input, app.window, (PointerHandler){
+    input_init(&app.input, app.window, (InputHandler){
         .context = &app,
         .pointer_down = on_pointer_down,
         .pointer_move = on_pointer_move,
-        .pointer_up = on_pointer_up
+        .pointer_up = on_pointer_up,
+        .key_down = on_key_down
     });
 
 #ifdef __EMSCRIPTEN__
@@ -420,7 +456,9 @@ static void app_shutdown(void)
     if (app.audioAvailable)
         audio_destroy(&app.audio);
 
-    mesh_destroy(&app.propsMesh);
+    if (app.sceneReady)
+        scene_destroy(&app.scene);
+
     mesh_destroy(&app.roomMesh);
     renderer_destroy(&app.renderer);
 
@@ -439,10 +477,39 @@ static void app_shutdown(void)
 /* Frame                                                              */
 /* ---------------------------------------------------------------- */
 
-static void simulate(double deltaTime)
+static void update_hud(double deltaTime)
 {
-    (void)deltaTime;
-    /* Physics library: phase 2. */
+    app.hudTime += deltaTime;
+    app.hudFrames++;
+
+    if (app.hudTime < HUD_PERIOD)
+        return;
+
+    PhysicsEnergy energy;
+
+    physics_world_energy(&app.scene.physics, &energy);
+
+    char text[256];
+
+    SDL_snprintf(text, sizeof(text),
+                 "%s | %.0f fps | physics step %.1f ms | energy %.0f J (kinetic %.0f, elastic %.0f)",
+                 physics_solver_name(app.scene.physics.solverKind),
+                 (double)app.hudFrames / app.hudTime,
+                 app.scene.stepMilliseconds,
+                 (double)energy.total, (double)energy.kinetic, (double)energy.elastic);
+
+#ifdef __EMSCRIPTEN__
+    char script[384];
+
+    SDL_snprintf(script, sizeof(script),
+                 "if (window.tungsten) window.tungsten.setHud(\"%s\");", text);
+    emscripten_run_script(script);
+#else
+    SDL_SetWindowTitle(app.window, text);
+#endif
+
+    app.hudTime = 0.0;
+    app.hudFrames = 0;
 }
 
 static void update_running(void)
@@ -468,14 +535,30 @@ static void update_running(void)
     /* Simulation: fixed steps. */
     app.accumulator += deltaTime;
 
-    while (app.accumulator >= FIXED_TIMESTEP)
+    int steps = 0;
+
+    /* A step costing more than half a frame: one per frame keeps input responsive. */
+    int maxSteps = app.scene.stepMilliseconds > 0.5 * 1000.0 * FIXED_TIMESTEP ? 1 : MAX_STEPS_PER_FRAME;
+
+    while (app.accumulator >= FIXED_TIMESTEP && steps < maxSteps)
     {
-        simulate(FIXED_TIMESTEP);
+        scene_step(&app.scene, (float)FIXED_TIMESTEP);
 
         app.simulationTime += FIXED_TIMESTEP;
         app.accumulator -= FIXED_TIMESTEP;
+        steps++;
     }
+
+    /* Too slow for real time: drop the backlog (slow motion, no freeze). */
+    if (app.accumulator >= FIXED_TIMESTEP)
+        app.accumulator = 0.0;
+
+    update_hud(deltaTime);
 }
+
+#ifndef __EMSCRIPTEN__
+static void capture_if_requested(void);
+#endif
 
 static void render_frame(void)
 {
@@ -487,10 +570,86 @@ static void render_frame(void)
                          room_light_position(&app.room));
 
     renderer_draw(&app.renderer, &app.roomMesh);
-    renderer_draw(&app.renderer, &app.propsMesh);
+
+    if (app.sceneReady)
+        scene_draw(&app.scene, &app.renderer);
+
+#ifndef __EMSCRIPTEN__
+    /* The capture reads the back buffer before it is presented. */
+    capture_if_requested();
+#endif
 
     SDL_GL_SwapWindow(app.window);
 }
+
+#ifndef __EMSCRIPTEN__
+
+/*
+ * Automated capture (native only): TUNGSTEN_CAPTURE=<file.bmp> and
+ * TUNGSTEN_CAPTURE_FRAMES=<n> render n frames, save the image, quit.
+ * Optional TUNGSTEN_SOLVER=1|2|3 picks the solver first.
+ */
+static void capture_if_requested(void)
+{
+    static int frame = 0;
+    static int target = -1;
+    static const char *path = NULL;
+
+    if (target < 0)
+    {
+        /* SDL_getenv may reuse one buffer on Windows: copy each value at once. */
+        const char *value = SDL_getenv("TUNGSTEN_CAPTURE");
+
+        path = value != NULL ? SDL_strdup(value) : NULL;
+
+        value = SDL_getenv("TUNGSTEN_CAPTURE_FRAMES");
+        target = path != NULL ? (value != NULL ? SDL_atoi(value) : 300) : 0;
+
+        value = SDL_getenv("TUNGSTEN_SOLVER");
+        int solver = value != NULL ? SDL_atoi(value) : 0;
+
+        if (solver >= 1 && solver <= 3)
+            scene_set_solver(&app.scene, (PhysicsSolverKind)(solver - 1));
+    }
+
+    if (path == NULL || ++frame < target)
+        return;
+
+    int width = app.renderer.width;
+    int height = app.renderer.height;
+
+    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(0, width, height, 24, SDL_PIXELFORMAT_RGB24);
+
+    if (surface != NULL)
+    {
+        glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, surface->pixels);
+
+        /* OpenGL rows go bottom-up. */
+        Uint8 *pixels = surface->pixels;
+        int pitch = surface->pitch;
+        Uint8 *row = SDL_malloc((size_t)pitch);
+
+        for (int y = 0; row != NULL && y < height / 2; ++y)
+        {
+            SDL_memcpy(row, pixels + y * pitch, (size_t)pitch);
+            SDL_memcpy(pixels + y * pitch, pixels + (height - 1 - y) * pitch, (size_t)pitch);
+            SDL_memcpy(pixels + (height - 1 - y) * pitch, row, (size_t)pitch);
+        }
+
+        SDL_free(row);
+
+        if (SDL_SaveBMP(surface, path) != 0)
+            SDL_Log("Capture to %s failed: %s", path, SDL_GetError());
+        else
+            SDL_Log("Captured frame %d to %s", frame, path);
+
+        SDL_FreeSurface(surface);
+    }
+
+    app.quit = true;
+}
+
+#endif
 
 static void app_frame(void)
 {

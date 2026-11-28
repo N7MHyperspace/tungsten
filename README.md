@@ -8,7 +8,7 @@ The repository holds two independent projects:
 | Folder | What it is | Status |
 |---|---|---|
 | [`2d/`](2d/README.md) | **2D version**: rigid rectangles (Box2D 3.2 + Flecs ECS) with real material properties, contact mechanics, and a physically based acoustic simulation of the scene (modal synthesis, friction, structure-borne and air-borne sound, spatial listener). | Starting point of the project, kept as is (tag `v1-2d-box2d`). |
-| [`3d/`](3d/README.md) | **3D version**: a custom physics library with soft bodies (interchangeable XPBD-FEM, implicit variational FEM and Vertex Block Descent solvers), thermal energy that changes mechanical properties, a first-person camera in a closed room, and audio coupled to the physics. | In development, phase by phase. |
+| [`3d/`](3d/README.md) | **3D version**: a custom physics library with soft bodies (interchangeable XPBD-FEM, energy-momentum FEM and Vertex Block Descent solvers), a first-person camera in a closed room; thermal energy and physics-coupled audio to come. | In development: phase 2 of 4 done. |
 
 Each folder builds on its own:
 

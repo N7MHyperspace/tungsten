@@ -1,0 +1,76 @@
+#ifndef TUNGSTEN_PHYSICS_MATERIAL_H
+#define TUNGSTEN_PHYSICS_MATERIAL_H
+
+/*
+ * Physical material properties (same data as the 2D version).
+ *
+ * These are the only inputs: the solid mechanics (Lame parameters,
+ * mass, damping), the contact mechanics (restitution, static and
+ * kinetic friction) and later the thermal and acoustic models are all
+ * derived from them.
+ *
+ * Values are typical engineering figures at room temperature.
+ */
+
+typedef enum
+{
+    PHYSICS_MATERIAL_STEEL,
+    PHYSICS_MATERIAL_ALUMINUM,
+    PHYSICS_MATERIAL_GLASS,
+    PHYSICS_MATERIAL_WOOD,
+    PHYSICS_MATERIAL_PLASTIC,
+    PHYSICS_MATERIAL_RUBBER,
+    PHYSICS_MATERIAL_CONCRETE,
+
+    PHYSICS_MATERIAL_COUNT
+
+} PhysicsMaterialId;
+
+typedef struct
+{
+    const char *name;
+
+    /* Elasticity and inertia */
+    float youngModulus;     /* E, Pa                                    */
+    float density;          /* rho, kg/m^3                              */
+    float poissonRatio;     /* nu, dimensionless                        */
+
+    /*
+     * Contact yield strength, Pa: the pressure at which the surface
+     * starts to deform plastically. 0 means an elastomer that does
+     * not yield (it only deforms elastically).
+     */
+    float yieldStrength;
+
+    /* Internal damping: loss factor eta (energy lost per cycle / 2 pi) */
+    float lossFactor;
+
+    /*
+     * Dry friction of this material sliding on a hard counterface
+     * (measured: surface chemistry cannot be derived from bulk
+     * properties). Friction falls from the static to the kinetic
+     * value as the sliding speed exceeds the Stribeck velocity.
+     */
+    float staticFriction;
+    float kineticFriction;
+    float stribeckVelocity; /* m/s                                      */
+
+    /* Surface texture */
+    float roughness;        /* Ra, arithmetic mean roughness, m         */
+    float asperitySpacing;  /* typical distance between asperities, m   */
+
+    /*
+     * Sound absorption coefficient of the surface (fraction of the
+     * incident sound energy not reflected; measured, mid frequencies).
+     */
+    float acousticAbsorption;
+
+} PhysicsMaterial;
+
+/* Lame parameters mu (shear modulus) and lambda from E and nu, Pa. */
+void physics_material_lame(const PhysicsMaterial *material, float *mu, float *lambda);
+
+/* Returns the material, or NULL for an invalid id. */
+const PhysicsMaterial *physics_material_get(PhysicsMaterialId id);
+
+#endif

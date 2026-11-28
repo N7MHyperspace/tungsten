@@ -2,12 +2,12 @@
 
 #include <string.h>
 
-void input_init(Input *input, SDL_Window *window, PointerHandler pointer)
+void input_init(Input *input, SDL_Window *window, InputHandler handler)
 {
     memset(input, 0, sizeof(*input));
 
     input->window = window;
-    input->pointer = pointer;
+    input->pointer = handler;
 }
 
 static void set_looking(Input *input, bool looking)
@@ -56,7 +56,7 @@ static void update_movement(Input *input)
 
 void input_process(Input *input)
 {
-    const PointerHandler *pointer = &input->pointer;
+    const InputHandler *pointer = &input->pointer;
 
     input->lookX = 0.0f;
     input->lookY = 0.0f;
@@ -124,6 +124,11 @@ void input_process(Input *input)
                                           (float)event.motion.x,
                                           (float)event.motion.y);
                 }
+                break;
+
+            case SDL_KEYDOWN:
+                if (!input->looking && !event.key.repeat && pointer->key_down != NULL)
+                    pointer->key_down(pointer->context, (int)event.key.keysym.scancode);
                 break;
 
             case SDL_WINDOWEVENT:

@@ -37,6 +37,17 @@
         }
 
         #overlay.clickable { cursor: pointer; }
+
+        #hud {
+            position: fixed;
+            left: 0.75rem;
+            top: 0.6rem;
+            color: #f0f0f0;
+            font-size: 0.8rem;
+            text-shadow: 0 1px 2px #000;
+            pointer-events: none;
+            user-select: none;
+        }
         #overlay.hidden { display: none; }
 
         #panel {
@@ -86,6 +97,8 @@
 <body>
     <canvas id="canvas" tabindex="-1"></canvas>
 
+    <div id="hud"></div>
+
     <div id="overlay">
         <div id="panel">
             <h1>tungsten</h1>
@@ -94,6 +107,7 @@
                 <li><b>Right mouse</b> (hold): look around</li>
                 <li>While holding it: <kbd>Z</kbd><kbd>Q</kbd><kbd>S</kbd><kbd>D</kbd> (AZERTY) or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> (QWERTY) move, <kbd>Space</kbd> up, <kbd>A</kbd> (AZERTY) / <kbd>Q</kbd> (QWERTY) down</li>
                 <li><b>Left mouse</b> drag: pull objects with a spring</li>
+                <li><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> solver: XPBD / energy-momentum / VBD &nbsp; <kbd>R</kbd> reset</li>
             </ul>
         </div>
     </div>
@@ -111,8 +125,11 @@
         };
 
         /* Called by the application (src/app/app.c). */
+        var hud = document.getElementById('hud');
+
         window.tungsten = {
             state: 'loading',
+            setHud: function (text) { hud.textContent = text; },
             setStatus: function (status) {
                 window.tungsten.state = status;
                 if (status === 'ready') {
