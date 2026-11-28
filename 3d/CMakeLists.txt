@@ -1,0 +1,103 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(Tungsten
+    VERSION 0.1.0
+    LANGUAGES C
+)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+# --------------------------------------------------
+# Application
+# --------------------------------------------------
+
+add_executable(tungsten
+    src/app/main.c
+    src/app/app.c
+    src/platform/gl_loader.c
+    src/render/renderer.c
+    src/render/mesh.c
+    src/view/camera.c
+    src/input/input.c
+    src/world/room.c
+    src/audio/audio.c
+)
+
+target_include_directories(tungsten PRIVATE src)
+
+if(EMSCRIPTEN)
+
+    # The SDL2 port must be enabled for compilation (headers) and linking.
+    target_compile_options(tungsten PRIVATE "--use-port=sdl2")
+
+    target_link_options(tungsten PRIVATE
+        "--use-port=sdl2"
+        # WebGL2 = OpenGL ES 3.0
+        "-sMIN_WEBGL_VERSION=2"
+        "-sMAX_WEBGL_VERSION=2"
+        "-sALLOW_MEMORY_GROWTH=1"
+        "-sINITIAL_MEMORY=64MB"
+        "-sMAXIMUM_MEMORY=512MB"
+        # Emscripten's default 64 KB stack is too small for simulation code.
+        "-sSTACK_SIZE=1MB"
+        "-sASSERTIONS=1"
+    )
+
+    set_target_properties(tungsten PROPERTIES SUFFIX ".html")
+
+    option(TUNGSTEN_EMSCRIPTEN_CONSOLE
+        "Use Emscripten's default page (logo header and text console) instead of the full-window page"
+        OFF
+    )
+
+    if(NOT TUNGSTEN_EMSCRIPTEN_CONSOLE)
+        set(TUNGSTEN_SHELL "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html")
+
+        target_link_options(tungsten PRIVATE "SHELL:--shell-file \"${TUNGSTEN_SHELL}\"")
+        set_property(TARGET tungsten APPEND PROPERTY LINK_DEPENDS "${TUNGSTEN_SHELL}")
+    endif()
+
+else()
+
+    find_package(SDL2 CONFIG REQUIRED)
+    find_package(OpenGL REQUIRED)
+
+    # SDL2main provides the platform entry point on Windows.
+    if(TARGET SDL2::SDL2main)
+        target_link_libraries(tungsten PRIVATE SDL2::SDL2main)
+    endif()
+
+    target_link_libraries(tungsten PRIVATE SDL2::SDL2 OpenGL::GL)
+
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(tungsten PRIVATE m)
+    endif()
+
+endif()
+
+# --------------------------------------------------
+# Tests (native only): cmake --build build && ctest --test-dir build
+# --------------------------------------------------
+
+if(NOT EMSCRIPTEN)
+    enable_testing()
+
+    add_executable(camera_test
+        tests/camera_test.c
+        src/view/camera.c
+        src/world/room.c
+        src/render/mesh.c
+        src/platform/gl_loader.c
+    )
+
+    target_include_directories(camera_test PRIVATE src)
+    target_link_libraries(camera_test PRIVATE SDL2::SDL2 OpenGL::GL)
+
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(camera_test PRIVATE m)
+    endif()
+
+    add_test(NAME camera COMMAND camera_test)
+endif()

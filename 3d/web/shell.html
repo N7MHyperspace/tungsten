@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <title>tungsten</title>
+    <style>
+        html, body {
+            margin: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #000;
+            font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        }
+
+        #canvas {
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+            outline: none;
+            touch-action: none;
+        }
+
+        #overlay {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0, 0, 0, 0.72);
+            color: #e8e8e8;
+            cursor: default;
+            user-select: none;
+        }
+
+        #overlay.clickable { cursor: pointer; }
+        #overlay.hidden { display: none; }
+
+        #panel {
+            max-width: 30rem;
+            padding: 2rem 2.5rem;
+            text-align: center;
+            line-height: 1.5;
+        }
+
+        #panel h1 {
+            margin: 0 0 0.25rem;
+            font-size: 2rem;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+        }
+
+        #status {
+            margin: 0.5rem 0 1.5rem;
+            font-size: 1.15rem;
+            color: #ffffff;
+        }
+
+        #controls {
+            margin: 0;
+            padding: 0;
+            list-style: none;
+            font-size: 0.9rem;
+            color: #b8b8b8;
+            text-align: left;
+        }
+
+        #controls li { margin: 0.2rem 0; }
+
+        kbd {
+            display: inline-block;
+            min-width: 1.4em;
+            padding: 0 0.35em;
+            border: 1px solid #666;
+            border-radius: 4px;
+            font: inherit;
+            font-size: 0.85em;
+            text-align: center;
+            color: #eee;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas" tabindex="-1"></canvas>
+
+    <div id="overlay">
+        <div id="panel">
+            <h1>tungsten</h1>
+            <p id="status">Loading…</p>
+            <ul id="controls">
+                <li><b>Right mouse</b> (hold): look around</li>
+                <li>While holding it: <kbd>Z</kbd><kbd>Q</kbd><kbd>S</kbd><kbd>D</kbd> (AZERTY) or <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> (QWERTY) move, <kbd>Space</kbd> up, <kbd>A</kbd> (AZERTY) / <kbd>Q</kbd> (QWERTY) down</li>
+                <li><b>Left mouse</b> drag: pull objects with a spring</li>
+            </ul>
+        </div>
+    </div>
+
+    <script>
+        var canvas = document.getElementById('canvas');
+        var overlay = document.getElementById('overlay');
+        var statusText = document.getElementById('status');
+
+        var Module = {
+            canvas: canvas,
+            tungstenStartRequested: false,
+            print: function (text) { console.log(text); },
+            printErr: function (text) { console.error(text); }
+        };
+
+        /* Called by the application (src/app/app.c). */
+        window.tungsten = {
+            state: 'loading',
+            setStatus: function (status) {
+                window.tungsten.state = status;
+                if (status === 'ready') {
+                    statusText.textContent = 'Click to start';
+                    overlay.classList.add('clickable');
+                } else if (status === 'starting') {
+                    statusText.textContent = 'Starting audio…';
+                    overlay.classList.remove('clickable');
+                } else if (status === 'running' || status === 'paused') {
+                    overlay.classList.add('hidden');
+                } else if (status === 'error') {
+                    statusText.textContent = 'Could not start (see the browser console).';
+                    overlay.classList.remove('clickable');
+                }
+            }
+        };
+
+        /*
+         * The click is the user gesture browsers require for audio: resume
+         * the AudioContext right here, then let the application start once
+         * audio is actually running.
+         */
+        overlay.addEventListener('click', function () {
+            if (!overlay.classList.contains('clickable'))
+                return;
+
+            var sdl = Module['SDL2'];
+
+            if (sdl && sdl.audioContext && sdl.audioContext.state === 'suspended')
+                sdl.audioContext.resume();
+
+            Module.tungstenStartRequested = true;
+            canvas.focus();
+        });
+
+        /* Right button: look around with the pointer locked (needs a gesture). */
+        canvas.addEventListener('mousedown', function (event) {
+            if (event.button === 2 && canvas.requestPointerLock)
+                canvas.requestPointerLock();
+        });
+
+        document.addEventListener('mouseup', function (event) {
+            if (event.button === 2 && document.pointerLockElement === canvas)
+                document.exitPointerLock();
+        });
+
+        canvas.addEventListener('contextmenu', function (event) {
+            event.preventDefault();
+        });
+    </script>
+    {{{ SCRIPT }}}
+</body>
+</html>
