@@ -1,11 +1,18 @@
-# Build output (native and WebAssembly)
-/build/
-/build-wasm/
-/build-*/
+# Build output (native and WebAssembly), in any project folder
+build/
+build-wasm/
+build-*/
 
-# Editor / OS files
+# Visual Studio / VS Code / JetBrains state and their CMake output
+.vs/
+out/
 .vscode/
 .idea/
+*.user
+CMakeSettings.json
+CMakeUserPresets.json
+
+# Editor / OS files
 *.swp
 .DS_Store
 Thumbs.db
