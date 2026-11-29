@@ -167,10 +167,16 @@ static void solve_tet(
 
 static void solve_elements(PhysicsWorld *world, XpbdSolver *solver, float h)
 {
-    for (int t = 0; t < world->tetCount; ++t)
+    /* Rigid bodies are moved by the rigid solver (their nodes are fixed here). */
+    for (int b = 0; b < world->bodyCount; ++b)
     {
-        solve_tet(world, solver, t, world->tetMu[t], world->tetLambda[t],
-                  world->tetBeta[t], h);
+        const PhysicsBody *body = &world->bodies[b];
+
+        if (body->dynamics == PHYSICS_DYNAMICS_RIGID)
+            continue;
+
+        for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
+            solve_tet(world, solver, t, world->tetMu[t], world->tetLambda[t], world->tetBeta[t], h);
     }
 }
 
@@ -243,7 +249,7 @@ static Vec3 anchor_velocity(const PhysicsWorld *world, const Vec3 *velocity, con
  * (Macklin et al. 2020). Hard projections keep penetration minimal and
  * store no spring energy.
  */
-static void solve_contacts(PhysicsWorld *world, XpbdSolver *solver)
+static void solve_contacts(PhysicsWorld *world, XpbdSolver *solver, float h)
 {
     for (int i = 0; i < world->contactCount; ++i)
     {
@@ -259,10 +265,12 @@ static void solve_contacts(PhysicsWorld *world, XpbdSolver *solver)
         if (weight <= 0.0f)
             continue;
 
-        /* Non-penetration. */
-        move_contact(world, c, vec3_scale(c->normal, -gap), weight);
+        /* Non-penetration (compliant against rigid bodies: alpha~ = alpha / h^2). */
+        float lambda = -gap / (weight + c->compliance / (h * h));
 
-        solver->normalLambda[i] += -gap / weight;
+        move_contact(world, c, vec3_scale(c->normal, lambda * weight), weight);
+
+        solver->normalLambda[i] += lambda;
         c->active = true;
 
         if (!world->settings.friction)
@@ -413,9 +421,25 @@ static void xpbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
     int substeps = world->settings.xpbdSubsteps > 0 ? world->settings.xpbdSubsteps : 1;
     float h = dt / (float)substeps;
 
+    /*
+     * Rigid bodies' nodes are fixed obstacles here (moved by the rigid
+     * solver): only soft bodies' nodes are integrated.
+     */
+    for (int i = 0; i < world->nodeCount; ++i)
+    {
+        solver->substepStart[i] = world->position[i];
+        solver->velocityBefore[i] = world->velocity[i];
+    }
+
+#define FOR_SOFT_NODES(i)                                                                  \
+    for (int b_ = 0; b_ < world->bodyCount; ++b_)                                          \
+        if (world->bodies[b_].dynamics != PHYSICS_DYNAMICS_RIGID)                          \
+            for (int i = world->bodies[b_].firstNode;                                      \
+                 i < world->bodies[b_].firstNode + world->bodies[b_].nodeCount; ++i)
+
     for (int s = 0; s < substeps; ++s)
     {
-        for (int i = 0; i < world->nodeCount; ++i)
+        FOR_SOFT_NODES(i)
         {
             solver->substepStart[i] = world->position[i];
             solver->velocityBefore[i] = world->velocity[i];
@@ -432,9 +456,9 @@ static void xpbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
 
         solve_elements(world, solver, h);
         solve_drag(world, h);
-        solve_contacts(world, solver);
+        solve_contacts(world, solver, h);
 
-        for (int i = 0; i < world->nodeCount; ++i)
+        FOR_SOFT_NODES(i)
             world->velocity[i] = vec3_scale(vec3_sub(world->position[i], solver->substepStart[i]), 1.0f / h);
 
         velocity_pass(world, solver, h);

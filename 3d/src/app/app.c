@@ -36,11 +36,10 @@
 #define HUD_PERIOD 0.25
 
 /*
- * Heat gun power, W. Mesh nodes here stand for ~8 kg of material, so a
- * hand-held 2 kW gun would take minutes to show; this is an industrial
- * burner.
+ * Heat gun power reaching the surface, W: a hand-held 2 kW hot-air gun
+ * at close range (the workshop's objects weigh grams to kilograms).
  */
-#define HEAT_GUN_POWER 50000.0f
+#define HEAT_GUN_POWER 1500.0f
 
 /* Browser: start without sound if audio does not run within this time. */
 #define AUDIO_START_TIMEOUT 3.0
@@ -301,8 +300,8 @@ static bool build_scene(void)
 
     app.sceneReady = true;
 
-    /* Standing near the back wall, eyes at 1.7 m, looking at the bodies. */
-    camera_init(&app.camera, vec3(0.0f, 1.7f, 4.0f), 0.0f, tg_radians(-12.0f));
+    /* Standing near the workshop's back wall, eyes at 1.6 m, looking down at the objects. */
+    camera_init(&app.camera, vec3(0.2f, 1.6f, 1.35f), 0.0f, tg_radians(-38.0f));
 
     return true;
 }

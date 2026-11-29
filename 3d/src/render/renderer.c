@@ -45,7 +45,7 @@ static const char *FRAGMENT_SHADER =
     "    vec3 toLight = uLightPosition - vPosition;\n"
     "    float distance2 = dot(toLight, toLight);\n"
     "    vec3 l = toLight * inversesqrt(distance2);\n"
-    "    float diffuse = max(dot(n, l), 0.0) * 18.0 / (1.0 + distance2);\n"
+    "    float diffuse = max(dot(n, l), 0.0) * 7.0 / (1.0 + distance2);\n"
     "    float ambient = mix(0.10, 0.22, 0.5 + 0.5 * n.y);\n"
     /* Small specular highlight. */
     "    vec3 v = normalize(uCameraPosition - vPosition);\n"

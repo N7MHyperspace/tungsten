@@ -2,6 +2,10 @@
 
 float incremental_contact_stiffness(const PhysicsWorld *world, const PhysicsContact *contact, float h)
 {
+    /* Soft against rigid: the shared compliance (see PhysicsContact). */
+    if (contact->compliance > 0.0f)
+        return 1.0f / contact->compliance;
+
     /*
      * The larger of two scales:
      *   - inertial, m / h^2: a resting node sinks only about g h^2;
@@ -10,15 +14,15 @@ float incremental_contact_stiffness(const PhysicsWorld *world, const PhysicsCont
      *     moduli the solver uses: the contact is as stiff as the
      *     materials, so it can stop them.
      */
-    const PhysicsMaterial *self = physics_material_get(world->bodies[world->nodeBody[contact->node]].material);
+    const PhysicsMaterial *self = physics_material_get((PhysicsMaterialId)world->nodeMaterial[contact->node]);
 
     PhysicsMaterialId otherId = contact->kind == PHYSICS_CONTACT_TRIANGLE
-        ? world->bodies[world->triangleBody[contact->triangle]].material
+        ? (PhysicsMaterialId)world->triangleMaterial[contact->triangle]
         : world->boundaryMaterial;
 
     const PhysicsMaterial *other = physics_material_get(otherId);
 
-    float selfModulus = physics_world_young_modulus(world, world->bodies[world->nodeBody[contact->node]].material, true);
+    float selfModulus = physics_world_young_modulus(world, (PhysicsMaterialId)world->nodeMaterial[contact->node], true);
     float otherModulus = physics_world_young_modulus(world, otherId, true);
 
     float compliance = (1.0f - self->poissonRatio * self->poissonRatio) / selfModulus +

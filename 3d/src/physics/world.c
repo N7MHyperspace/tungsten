@@ -7,6 +7,8 @@
 #include "physics/collision.h"
 #include "physics/contact_model.h"
 #include "physics/incremental.h"
+#include "physics/modal.h"
+#include "physics/shape.h"
 #include "physics/neohookean.h"
 #include "physics/solver.h"
 #include "physics/tetmesh.h"
@@ -26,6 +28,7 @@ PhysicsSettings physics_default_settings(void)
         .maxStepSplits = 4,
         .cgIterations = 60,
         .cgTolerance = 1.0e-3f,
+        .rigidSubsteps = 16,
         .vbdSubsteps = 4,
         .vbdIterations = 10,
         .stiffnessLimit = 2.0e8f,
@@ -84,6 +87,8 @@ static bool reserve_nodes(PhysicsWorld *w, int needed)
     GROW_NODES(surfaceNode)
     GROW_NODES(temperature)
     GROW_NODES(heatCapacity)
+    GROW_NODES(nodeMaterial)
+    GROW_NODES(restOffset)
 
 #undef GROW_NODES
 
@@ -111,6 +116,8 @@ static bool reserve_tets(PhysicsWorld *w, int needed)
     GROW_TETS(tetMu)
     GROW_TETS(tetLambda)
     GROW_TETS(tetBeta)
+    GROW_TETS(tetMaterial)
+    GROW_TETS(tetTemperatureUsed)
 
 #undef GROW_TETS
 
@@ -132,6 +139,11 @@ static bool reserve_triangles(PhysicsWorld *w, int needed)
     capacity = w->triangleCapacity;
 
     if (!grow((void **)&w->triangleBody, &capacity, needed, sizeof(*w->triangleBody)))
+        return false;
+
+    capacity = w->triangleCapacity;
+
+    if (!grow((void **)&w->triangleMaterial, &capacity, needed, sizeof(*w->triangleMaterial)))
         return false;
 
     w->triangleCapacity = capacity;
@@ -191,15 +203,40 @@ void physics_world_destroy(PhysicsWorld *world)
     free(world->tetBody);
     free(world->triangles);
     free(world->triangleBody);
+    free(world->triangleMaterial);
+    free(world->nodeMaterial);
+    free(world->restOffset);
+    free(world->tetMaterial);
+    free(world->tetTemperatureUsed);
     free(world->contacts);
+
+    for (int b = 0; b < PHYSICS_MAX_BODIES; ++b)
+        if (world->modes[b] != NULL)
+        {
+            modal_free(world->modes[b]);
+            free(world->modes[b]);
+        }
 
     physics_collision_shutdown();
 
     memset(world, 0, sizeof(*world));
 }
 
+static void forget_modes(PhysicsWorld *world)
+{
+    for (int b = 0; b < PHYSICS_MAX_BODIES; ++b)
+        if (world->modes[b] != NULL)
+        {
+            modal_free(world->modes[b]);
+            free(world->modes[b]);
+            world->modes[b] = NULL;
+        }
+}
+
 void physics_world_clear(PhysicsWorld *world)
 {
+    forget_modes(world);
+
     world->nodeCount = 0;
     world->tetCount = 0;
     world->triangleCount = 0;
@@ -226,60 +263,61 @@ void physics_world_clear(PhysicsWorld *world)
 /* Bodies                                                             */
 /* ---------------------------------------------------------------- */
 
-int physics_world_add_box(
+int physics_world_add_mesh(
     PhysicsWorld *world,
-    Vec3 center,
-    Vec3 size,
+    const TetMesh *mesh,
+    Vec3 position,
     Quat orientation,
-    float cellSize,
-    PhysicsMaterialId materialId,
-    Vec3 color
+    PhysicsMaterialId defaultMaterial,
+    Vec3 color,
+    PhysicsDynamics dynamics
 )
 {
-    const PhysicsMaterial *material = physics_material_get(materialId);
-
-    if (material == NULL || world->bodyCount >= PHYSICS_MAX_BODIES)
-        return -1;
-
-    TetMesh mesh;
-
-    if (!tetmesh_box(vec3_scale(size, 0.5f), cellSize, &mesh))
+    if (physics_material_get(defaultMaterial) == NULL || world->bodyCount >= PHYSICS_MAX_BODIES ||
+        mesh->nodeCount == 0 || mesh->tetCount == 0)
         return -1;
 
     int firstNode = world->nodeCount;
     int firstTet = world->tetCount;
     int firstTriangle = world->triangleCount;
 
-    if (!reserve_nodes(world, firstNode + mesh.nodeCount) ||
-        !reserve_tets(world, firstTet + mesh.tetCount) ||
-        !reserve_triangles(world, firstTriangle + mesh.triangleCount))
-    {
-        tetmesh_free(&mesh);
+    if (!reserve_nodes(world, firstNode + mesh->nodeCount) ||
+        !reserve_tets(world, firstTet + mesh->tetCount) ||
+        !reserve_triangles(world, firstTriangle + mesh->triangleCount))
         return -1;
-    }
 
     int body = world->bodyCount++;
 
-    for (int i = 0; i < mesh.nodeCount; ++i)
+    for (int i = 0; i < mesh->nodeCount; ++i)
     {
         int n = firstNode + i;
 
-        world->position[n] = vec3_add(center, quat_rotate(orientation, mesh.nodes[i]));
+        world->position[n] = vec3_add(position, quat_rotate(orientation, mesh->nodes[i]));
         world->velocity[n] = vec3(0.0f, 0.0f, 0.0f);
         world->previous[n] = world->position[n];
         world->mass[n] = 0.0f;
         world->nodeBody[n] = body;
         world->surfaceNode[n] = 0;
+        world->nodeMaterial[n] = (int)defaultMaterial;
     }
 
     float totalMass = 0.0f;
+    double materialMass[PHYSICS_MATERIAL_COUNT] = {0};
 
-    for (int t = 0; t < mesh.tetCount; ++t)
+    for (int t = 0; t < mesh->tetCount; ++t)
     {
         int e = firstTet + t;
+        int materialId = mesh->tetMaterial != NULL ? mesh->tetMaterial[t] : (int)defaultMaterial;
+        const PhysicsMaterial *material = physics_material_get((PhysicsMaterialId)materialId);
+
+        if (material == NULL)
+        {
+            materialId = (int)defaultMaterial;
+            material = physics_material_get(defaultMaterial);
+        }
 
         for (int k = 0; k < 4; ++k)
-            world->tets[e][k] = firstNode + mesh.tets[t][k];
+            world->tets[e][k] = firstNode + mesh->tets[t][k];
 
         Vec3 x0 = world->position[world->tets[e][0]];
 
@@ -294,6 +332,7 @@ int physics_world_add_box(
         world->restInverseReference[e] = world->restInverse[e];
         world->restVolumeReference[e] = volume;
         world->tetBody[e] = body;
+        world->tetMaterial[e] = materialId;
 
         /*
          * Set by the material update at the start of every step; the
@@ -304,6 +343,7 @@ int physics_world_add_box(
         world->tetMu[e] = 0.0f;
         world->tetLambda[e] = 0.0f;
         world->tetBeta[e] = 0.0f;
+        world->tetTemperatureUsed[e] = -1.0f;   /* forces the first update */
 
         /* Lumped mass: a quarter of the element's mass to each node. */
         float quarter = 0.25f * material->density * volume;
@@ -312,51 +352,213 @@ int physics_world_add_box(
             world->mass[world->tets[e][k]] += quarter;
 
         totalMass += material->density * volume;
+        materialMass[materialId] += material->density * volume;
     }
 
-    for (int i = 0; i < mesh.nodeCount; ++i)
+    Vec3 centre = vec3(0.0f, 0.0f, 0.0f);
+
+    for (int i = 0; i < mesh->nodeCount; ++i)
     {
         int n = firstNode + i;
         world->inverseMass[n] = world->mass[n] > 0.0f ? 1.0f / world->mass[n] : 0.0f;
+        centre = vec3_madd(centre, world->position[n], world->mass[n]);
     }
 
-    for (int f = 0; f < mesh.triangleCount; ++f)
+    centre = vec3_scale(centre, 1.0f / totalMass);
+
+    for (int i = 0; i < mesh->nodeCount; ++i)
+        world->restOffset[firstNode + i] = vec3_sub(world->position[firstNode + i], centre);
+
+    /* Surface: each triangle's material is its element's; nodes take a surface material. */
+    for (int f = 0; f < mesh->triangleCount; ++f)
     {
         int e = firstTriangle + f;
 
         for (int k = 0; k < 3; ++k)
-        {
-            world->triangles[e][k] = firstNode + mesh.triangles[f][k];
-            world->surfaceNode[world->triangles[e][k]] = 1;
-        }
+            world->triangles[e][k] = firstNode + mesh->triangles[f][k];
 
         world->triangleBody[e] = body;
+        world->triangleMaterial[e] = (int)defaultMaterial;
     }
 
-    world->nodeCount += mesh.nodeCount;
-    world->tetCount += mesh.tetCount;
-    world->triangleCount += mesh.triangleCount;
+    if (mesh->tetMaterial != NULL)
+    {
+        /* Triangle -> the element that owns it (the one using its 3 nodes). */
+        for (int t = 0; t < mesh->tetCount; ++t)
+        {
+            const int *v = mesh->tets[t];
+
+            for (int f = 0; f < mesh->triangleCount; ++f)
+            {
+                const int *tri = mesh->triangles[f];
+                int shared = 0;
+
+                for (int a = 0; a < 3; ++a)
+                    for (int c = 0; c < 4; ++c)
+                        shared += tri[a] == v[c];
+
+                if (shared == 3)
+                    world->triangleMaterial[firstTriangle + f] = mesh->tetMaterial[t];
+            }
+        }
+    }
+
+    for (int f = firstTriangle; f < firstTriangle + mesh->triangleCount; ++f)
+        for (int k = 0; k < 3; ++k)
+        {
+            world->surfaceNode[world->triangles[f][k]] = 1;
+            world->nodeMaterial[world->triangles[f][k]] = world->triangleMaterial[f];
+        }
+
+    world->nodeCount += mesh->nodeCount;
+    world->tetCount += mesh->tetCount;
+    world->triangleCount += mesh->triangleCount;
+
+    /* Main material: the largest mass share. */
+    int main = (int)defaultMaterial;
+
+    for (int m = 0; m < PHYSICS_MATERIAL_COUNT; ++m)
+        if (materialMass[m] > materialMass[main])
+            main = m;
 
     world->bodies[body] = (PhysicsBody){
-        .material = materialId,
+        .material = (PhysicsMaterialId)main,
         .color = color,
+        .requested = dynamics,
+        .dynamics = PHYSICS_DYNAMICS_SOFT,
         .firstNode = firstNode,
-        .nodeCount = mesh.nodeCount,
+        .nodeCount = mesh->nodeCount,
         .firstTet = firstTet,
-        .tetCount = mesh.tetCount,
+        .tetCount = mesh->tetCount,
         .firstTriangle = firstTriangle,
-        .triangleCount = mesh.triangleCount,
+        .triangleCount = mesh->triangleCount,
         .mass = totalMass
     };
 
-    tetmesh_free(&mesh);
+    if (world->modes[body] != NULL)
+    {
+        modal_free(world->modes[body]);
+        free(world->modes[body]);
+        world->modes[body] = NULL;
+    }
 
     physics_thermal_add_body(world, body);
 
-    /* The topology changed: rebuild the solver's caches. */
+    /* The topology changed: resolve dynamics and rebuild the solver's caches. */
     physics_world_set_solver(world, world->solverKind);
 
     return body;
+}
+
+int physics_world_add_box(
+    PhysicsWorld *world,
+    Vec3 center,
+    Vec3 size,
+    Quat orientation,
+    float cellSize,
+    PhysicsMaterialId material,
+    Vec3 color
+)
+{
+    TetMesh mesh;
+
+    if (physics_material_get(material) == NULL || !tetmesh_box(vec3_scale(size, 0.5f), cellSize, &mesh))
+        return -1;
+
+    /* Boxes keep their historical behaviour: soft bodies (the solver tests rely on it). */
+    int body = physics_world_add_mesh(world, &mesh, center, orientation, material, color, PHYSICS_DYNAMICS_SOFT);
+
+    tetmesh_free(&mesh);
+
+    return body;
+}
+
+int physics_world_add_shape(
+    PhysicsWorld *world,
+    const Shape *shape,
+    Vec3 position,
+    Quat orientation,
+    Vec3 color,
+    PhysicsDynamics dynamics
+)
+{
+    TetMesh mesh;
+
+    if (!shape_mesh(shape, &mesh))
+        return -1;
+
+    int body = physics_world_add_mesh(world, &mesh, position, orientation,
+                                      shape->count > 0 ? shape->parts[0].material : PHYSICS_MATERIAL_STEEL,
+                                      color, dynamics);
+
+    tetmesh_free(&mesh);
+
+    return body;
+}
+
+const BodyModes *physics_world_body_modes(PhysicsWorld *world, int body)
+{
+    if (body < 0 || body >= world->bodyCount)
+        return NULL;
+
+    if (world->modes[body] == NULL)
+    {
+        BodyModes *modes = calloc(1, sizeof(BodyModes));
+
+        if (modes == NULL)
+            return NULL;
+
+        if (!modal_analyze(world, body, 16000.0f, modes))
+            modes->modeCount = 0;
+
+        world->modes[body] = modes;
+    }
+
+    return world->modes[body];
+}
+
+PhysicsDynamics physics_world_auto_dynamics(const PhysicsWorld *world, int body)
+{
+    const PhysicsBody *b = &world->bodies[body];
+
+    double volume = 0.0;
+    float worst = 0.0f;     /* largest E / rho: the fastest elastic waves */
+
+    for (int t = b->firstTet; t < b->firstTet + b->tetCount; ++t)
+    {
+        const PhysicsMaterial *m = physics_material_get((PhysicsMaterialId)world->tetMaterial[t]);
+
+        volume += world->restVolumeReference[t];
+        worst = fmaxf(worst, m->youngModulus / m->density);
+    }
+
+    float size = cbrtf(6.0f * (float)(volume / (b->tetCount > 0 ? b->tetCount : 1)));
+
+    /* What the active soft solver resolves, as a modulus per density (m^2/s^2). */
+    float resolvable;
+
+    switch (world->solverKind)
+    {
+        case PHYSICS_SOLVER_XPBD:
+        {
+            float substep = world->settings.nominalStep /
+                            (float)(world->settings.xpbdSubsteps > 0 ? world->settings.xpbdSubsteps : 1);
+            float reach = world->settings.xpbdResolution * size / substep;
+
+            resolvable = reach * reach;
+            break;
+        }
+
+        case PHYSICS_SOLVER_IMPLICIT:
+            resolvable = world->settings.stiffnessLimit / physics_material_get(b->material)->density;
+            break;
+
+        default:
+            resolvable = world->settings.vbdStiffnessLimit / physics_material_get(b->material)->density;
+            break;
+    }
+
+    return worst > resolvable ? PHYSICS_DYNAMICS_RIGID : PHYSICS_DYNAMICS_SOFT;
 }
 
 /* ---------------------------------------------------------------- */
@@ -380,6 +582,15 @@ bool physics_world_set_solver(PhysicsWorld *world, PhysicsSolverKind kind)
 {
     PhysicsSolver *solver = NULL;
 
+    if ((int)kind < 0 || kind >= PHYSICS_SOLVER_COUNT)
+        return false;
+
+    /* Which bodies are rigid depends on what the solver resolves. */
+    PhysicsSolverKind previousKind = world->solverKind;
+
+    world->solverKind = kind;
+    physics_rigid_resolve(world);
+
     switch (kind)
     {
         case PHYSICS_SOLVER_XPBD:     solver = physics_solver_xpbd_create(world); break;
@@ -389,7 +600,11 @@ bool physics_world_set_solver(PhysicsWorld *world, PhysicsSolverKind kind)
     }
 
     if (solver == NULL)
+    {
+        world->solverKind = previousKind;
+        physics_rigid_resolve(world);
         return false;
+    }
 
     if (world->solver != NULL)
         world->solver->destroy(world->solver);
@@ -407,6 +622,76 @@ bool physics_world_set_solver(PhysicsWorld *world, PhysicsSolverKind kind)
         exchange_heat(world, -change);
 
     return true;
+}
+
+/*
+ * The soft solver with rigid nodes held as moving obstacles (zero inverse
+ * mass). Contacts the rigid solver owns keep their results; soft bodies'
+ * reactions on rigid ones are collected for the next step.
+ */
+static void step_soft(PhysicsWorld *world, float dt, bool anyRigid)
+{
+    if (!anyRigid)
+    {
+        world->solver->step(world->solver, world, dt);
+        return;
+    }
+
+    /*
+     * The soft solver only sees contacts that involve a soft body;
+     * rigid-only contacts (both sides fixed for it) would have zero
+     * weight. Results are copied back to their places afterwards.
+     */
+    PhysicsContact *all = world->contacts;
+    int allCount = world->contactCount;
+    int *index = malloc(sizeof(int) * (size_t)(allCount > 0 ? allCount : 1));
+    PhysicsContact *soft = malloc(sizeof(PhysicsContact) * (size_t)(allCount > 0 ? allCount : 1));
+
+    if (index == NULL || soft == NULL)
+    {
+        free(index);
+        free(soft);
+        return;
+    }
+
+    int softCount = 0;
+
+    for (int i = 0; i < allCount; ++i)
+        if (!physics_contact_rigid_owned(world, &all[i]))
+        {
+            all[i].compliance = physics_contact_soft_compliance(world, &all[i]);
+            index[softCount] = i;
+            soft[softCount++] = all[i];
+        }
+
+    for (int i = 0; i < world->nodeCount; ++i)
+        if (world->bodies[world->nodeBody[i]].dynamics == PHYSICS_DYNAMICS_RIGID)
+            world->inverseMass[i] = 0.0f;
+
+    int capacity = world->contactCapacity;
+
+    world->contacts = soft;
+    world->contactCount = softCount;
+    world->contactCapacity = softCount;
+
+    world->solver->step(world->solver, world, dt);
+
+    for (int k = 0; k < softCount; ++k)
+        all[index[k]] = world->contacts[k];
+
+    world->contacts = all;
+    world->contactCount = allCount;
+    world->contactCapacity = capacity;
+
+    for (int i = 0; i < world->nodeCount; ++i)
+        world->inverseMass[i] = world->mass[i] > 0.0f ? 1.0f / world->mass[i] : 0.0f;
+
+    free(index);
+    free(soft);
+
+    /* Rigid bodies already felt the soft ones (compliant contacts in their substeps). */
+    physics_rigid_update_deflection(world);
+    physics_rigid_write_nodes(world);
 }
 
 /* Moves energy between heat and the elastic energy (spread by capacity). */
@@ -450,6 +735,9 @@ static void potential_gradient(const PhysicsWorld *world, Vec3 *gradient)
 
     for (int t = 0; t < world->tetCount; ++t)
     {
+        /* Rigid bodies: their elastic energy is modal (float noise at true E is not strain). */
+        if (world->bodies[world->tetBody[t]].dynamics == PHYSICS_DYNAMICS_RIGID)
+            continue;
         const int *v = world->tets[t];
         Vec3 b[4];
 
@@ -465,6 +753,10 @@ static void potential_gradient(const PhysicsWorld *world, Vec3 *gradient)
     for (int i = 0; i < world->contactCount && world->solverKind != PHYSICS_SOLVER_XPBD; ++i)
     {
         const PhysicsContact *c = &world->contacts[i];
+
+        /* Hard constraints of the rigid solver are not penalty springs. */
+        if (physics_contact_rigid_owned(world, c))
+            continue;
         float gap = physics_contact_gap(world, world->position, c);
 
         if (gap >= 0.0f)
@@ -506,6 +798,9 @@ static void diagonal_stiffness(const PhysicsWorld *world, float *diagonal)
 
     for (int t = 0; t < world->tetCount; ++t)
     {
+        /* Rigid bodies: their elastic energy is modal (float noise at true E is not strain). */
+        if (world->bodies[world->tetBody[t]].dynamics == PHYSICS_DYNAMICS_RIGID)
+            continue;
         Vec3 b[4];
 
         physics_tet_shape_gradients(world, t, b);
@@ -519,6 +814,10 @@ static void diagonal_stiffness(const PhysicsWorld *world, float *diagonal)
     for (int i = 0; i < world->contactCount && world->solverKind != PHYSICS_SOLVER_XPBD; ++i)
     {
         const PhysicsContact *c = &world->contacts[i];
+
+        /* Hard constraints of the rigid solver are not penalty springs. */
+        if (physics_contact_rigid_owned(world, c))
+            continue;
 
         if (physics_contact_gap(world, world->position, c) < 0.0f)
             diagonal[c->node] += books_contact_stiffness(world, c);
@@ -541,7 +840,53 @@ static void diagonal_stiffness(const PhysicsWorld *world, float *diagonal)
  *      the mass metric, dx_i = -alpha g_i / m_i, with alpha found by
  *      bisection so the energy lands on the starting level.
  */
-static void guard_energy(PhysicsWorld *world, double startEnergy)
+/* Mechanical energy of one body: kinetic + gravitational + elastic (modal for rigid). */
+static double body_energy(const PhysicsWorld *world, int b)
+{
+    const PhysicsBody *body = &world->bodies[b];
+    double energy = 0.0;
+
+    for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+        energy += 0.5 * world->mass[i] * vec3_dot(world->velocity[i], world->velocity[i]) -
+                  world->mass[i] * vec3_dot(world->gravity, world->position[i]);
+
+    if (body->dynamics == PHYSICS_DYNAMICS_RIGID)
+    {
+        for (int m = 0; m < world->rigid[b].modeCount; ++m)
+            energy += 0.5 * world->rigid[b].omegaSquared[m] * world->rigid[b].modal[m] * world->rigid[b].modal[m];
+    }
+    else
+    {
+        for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
+            energy += world->restVolume[t] *
+                      neohookean_energy(physics_world_deformation(world, world->position, t), world->tetMu[t],
+                                        world->tetLambda[t]);
+    }
+
+    return energy;
+}
+
+/*
+ * Which bodies the guard may act on: those whose own energy rose during
+ * the step (weights = their gains). Removing a collision's excess from
+ * every body would slow bodies that touched nothing (action at a
+ * distance).
+ */
+static void guard_weights(const PhysicsWorld *world, const double *before, double *weight)
+{
+    double total = 0.0;
+
+    for (int b = 0; b < world->bodyCount; ++b)
+    {
+        weight[b] = fmax(body_energy(world, b) - before[b], 0.0);
+        total += weight[b];
+    }
+
+    for (int b = 0; b < world->bodyCount; ++b)
+        weight[b] = total > 0.0 ? weight[b] / total : 1.0 / world->bodyCount;
+}
+
+static void guard_energy(PhysicsWorld *world, double startEnergy, const double *bodyBefore)
 {
     PhysicsEnergy now;
 
@@ -585,12 +930,28 @@ static void guard_energy(PhysicsWorld *world, double startEnergy)
         }
     }
 
-    double fromKinetic = excess < relative ? excess : relative;
-    float scale = relative > 0.0 ? (float)sqrt(1.0 - fromKinetic / relative) : 1.0f;
+    /* Each gaining body gives back its share, from its own relative motion. */
+    double weight[PHYSICS_MAX_BODIES];
+
+    guard_weights(world, bodyBefore, weight);
+    (void)relative;
 
     for (int b = 0; b < world->bodyCount; ++b)
     {
         const PhysicsBody *body = &world->bodies[b];
+        double own = 0.0;
+
+        if (weight[b] <= 0.0)
+            continue;
+
+        for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+        {
+            Vec3 v = vec3_sub(world->velocity[i], centre[b]);
+            own += 0.5 * world->mass[i] * vec3_dot(v, v);
+        }
+
+        double take = fmin(excess * weight[b], own);
+        float scale = own > 0.0 ? (float)sqrt(1.0 - take / own) : 1.0f;
 
         for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
             world->velocity[i] = vec3_add(centre[b], vec3_scale(vec3_sub(world->velocity[i], centre[b]), scale));
@@ -625,8 +986,9 @@ static void guard_energy(PhysicsWorld *world, double startEnergy)
 
         for (int i = 0; i < world->nodeCount; ++i)
         {
-            /* Jacobi-preconditioned descent direction (alpha = 1: Newton). */
-            gradient[i] = vec3_scale(gradient[i], -1.0f / diagonal[i]);
+            /* Jacobi-preconditioned descent direction (alpha = 1: Newton); gaining bodies only. */
+            gradient[i] = weight[world->nodeBody[i]] > 0.0 ? vec3_scale(gradient[i], -1.0f / diagonal[i])
+                                                           : vec3(0.0f, 0.0f, 0.0f);
             longest = fmaxf(longest, vec3_length(gradient[i]));
             saved[i] = world->position[i];
         }
@@ -738,17 +1100,32 @@ void physics_world_step(PhysicsWorld *world, float dt)
         exchange_heat(world, -thermoelastic);
 
     PhysicsEnergy before;
+    double bodyBefore[PHYSICS_MAX_BODIES];
 
     physics_world_energy(world, &before);
+
+    if (world->settings.energyProjection)
+        for (int b = 0; b < world->bodyCount; ++b)
+            bodyBefore[b] = body_energy(world, b);
 
     memcpy(world->previous, world->position, sizeof(Vec3) * (size_t)world->nodeCount);
 
     physics_collision_detect(world, dt);
 
-    world->solver->step(world->solver, world, dt);
+    bool anyRigid = physics_world_has_dynamics(world, PHYSICS_DYNAMICS_RIGID);
+    bool anySoft = physics_world_has_dynamics(world, PHYSICS_DYNAMICS_SOFT);
+
+    /* Rigid bodies first: they move, then act as obstacles for the soft solver. */
+    if (anyRigid)
+        physics_rigid_step(world, dt);
+
+    if (anySoft)
+    {
+        step_soft(world, dt, anyRigid);
+    }
 
     if (world->settings.energyProjection)
-        guard_energy(world, (double)before.total);
+        guard_energy(world, (double)before.total, bodyBefore);
 
 
     PhysicsEnergy after;
@@ -931,8 +1308,17 @@ void physics_world_energy(const PhysicsWorld *world, PhysicsEnergy *energy)
         energy->gravitational -= world->mass[i] * vec3_dot(world->gravity, world->position[i]);
     }
 
+    /* Rigid bodies: quasi-static modal deflection energy, 1/2 sum omega^2 q^2. */
+    for (int b = 0; b < world->bodyCount; ++b)
+        if (world->bodies[b].dynamics == PHYSICS_DYNAMICS_RIGID)
+            for (int m = 0; m < world->rigid[b].modeCount; ++m)
+                energy->elastic += 0.5f * world->rigid[b].omegaSquared[m] * world->rigid[b].modal[m] * world->rigid[b].modal[m];
+
     for (int t = 0; t < world->tetCount; ++t)
     {
+        /* Rigid bodies: their elastic energy is modal (float noise at true E is not strain). */
+        if (world->bodies[world->tetBody[t]].dynamics == PHYSICS_DYNAMICS_RIGID)
+            continue;
         Mat3 F = physics_world_deformation(world, world->position, t);
 
         energy->elastic += world->restVolume[t] * neohookean_energy(F, world->tetMu[t], world->tetLambda[t]);
@@ -952,6 +1338,10 @@ void physics_world_energy(const PhysicsWorld *world, PhysicsEnergy *energy)
     for (int i = 0; i < world->contactCount && world->solverKind != PHYSICS_SOLVER_XPBD; ++i)
     {
         const PhysicsContact *c = &world->contacts[i];
+
+        /* Hard constraints of the rigid solver are not penalty springs. */
+        if (physics_contact_rigid_owned(world, c))
+            continue;
 
         float gap = physics_contact_gap(world, world->position, c);
 

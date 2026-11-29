@@ -15,7 +15,7 @@
  * outward winding that uses the same face diagonals as the tetrahedra.
  */
 
-typedef struct
+typedef struct TetMesh
 {
     int nodeCount;
     Vec3 *nodes;            /* rest positions, centred on the origin   */
@@ -25,6 +25,8 @@ typedef struct
 
     int triangleCount;
     int (*triangles)[3];    /* boundary, counter-clockwise from outside */
+
+    int *tetMaterial;       /* PhysicsMaterialId per tet, or NULL       */
 
 } TetMesh;
 

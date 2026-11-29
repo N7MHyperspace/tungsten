@@ -11,51 +11,50 @@
 #define AUDIO_CHANNELS 2
 #define AUDIO_BUFFER_FRAMES 512
 
-/* Output sample per pascal at the ear: 1 Pa (94 dB SPL) at -12 dBFS. */
-#define LISTENER_SENSITIVITY 0.25f
+/* Pressure at full scale with the system volume at maximum: 100 dB SPL. */
+#define AUDIO_FULL_SCALE_PA 2.0f
 
-/* Compressor (stereo-linked RMS): sliding stays audible, slams do not overwhelm. */
-#define COMPRESSOR_THRESHOLD 0.03f      /* -30 dBFS */
-#define COMPRESSOR_RATIO 4.0f
-#define COMPRESSOR_ATTACK_TIME 0.005f   /* s */
-#define COMPRESSOR_RELEASE_TIME 0.3f    /* s */
+/* Threshold of hearing, 0 dB SPL (at 1 kHz). */
+#define HEARING_THRESHOLD_PA 20.0e-6f
 
-/* Peak limiter: instant attack, slow release, then a soft clip. */
-#define LIMITER_THRESHOLD 0.8f
-#define LIMITER_RELEASE_TIME 0.2f       /* s */
+/* Full scale is reached at this fraction of the range (headroom). */
+#define RANGE_HEADROOM 0.9f
+
+#define RANGE_ATTACK_TIME 0.002f        /* s: the range follows a bang this fast  */
+#define RANGE_RELEASE_TIME 3.0f         /* s: and recovers this slowly           */
+#define LEVEL_TIME 0.01f                /* s: rms window of the threshold gate   */
 
 void audio_master(Audio *audio, float *output, int frames)
 {
     for (int i = 0; i < frames; ++i)
     {
-        float left = output[2 * i] * LISTENER_SENSITIVITY;
-        float right = output[2 * i + 1] * LISTENER_SENSITIVITY;
+        float left = output[2 * i];
+        float right = output[2 * i + 1];
 
-        float power = 0.5f * (left * left + right * right);
-        float coefficient = power > audio->compressorLevel ? audio->compressorAttack
-                                                           : audio->compressorRelease;
+        /* Range: rises towards a louder peak fast, relaxes back to full scale slowly. */
+        float peak = fmaxf(fabsf(left), fabsf(right)) / RANGE_HEADROOM;
 
-        audio->compressorLevel += (power - audio->compressorLevel) * coefficient;
+        if (peak > audio->range)
+            audio->range += (peak - audio->range) * audio->rangeAttack;
+        else
+            audio->range = fmaxf(AUDIO_FULL_SCALE_PA, audio->range * audio->rangeRelease);
 
-        float level = sqrtf(audio->compressorLevel);
+        /* A peak faster than the attack never exceeds full scale. */
+        float range = fmaxf(audio->range, peak * RANGE_HEADROOM);
 
-        if (level > COMPRESSOR_THRESHOLD)
+        /* Threshold gate (shifted with the range): silence below hearing. */
+        float threshold = HEARING_THRESHOLD_PA * (range / AUDIO_FULL_SCALE_PA);
+        float sample[2] = {left, right};
+
+        for (int c = 0; c < 2; ++c)
         {
-            float compressed = COMPRESSOR_THRESHOLD * powf(level / COMPRESSOR_THRESHOLD, 1.0f / COMPRESSOR_RATIO);
-            float makeup = compressed / level;
+            audio->level[c] += (sample[c] * sample[c] - audio->level[c]) * audio->levelCoefficient;
 
-            left *= makeup;
-            right *= makeup;
+            float rms = sqrtf(audio->level[c]);
+            float audible = fminf(fmaxf((rms - threshold) / threshold, 0.0f), 1.0f);
+
+            output[2 * i + c] = fminf(fmaxf(sample[c] * audible / range, -1.0f), 1.0f);
         }
-
-        float peak = fmaxf(fabsf(left), fabsf(right));
-
-        audio->limiterEnvelope = fmaxf(peak, audio->limiterEnvelope * audio->limiterRelease);
-
-        float gain = audio->limiterEnvelope > LIMITER_THRESHOLD ? LIMITER_THRESHOLD / audio->limiterEnvelope : 1.0f;
-
-        output[2 * i] = tanhf(left * gain);
-        output[2 * i + 1] = tanhf(right * gain);
     }
 }
 
@@ -73,9 +72,10 @@ static void audio_setup_engine(Audio *audio)
 {
     acoustics_init(&audio->acoustics, audio->sampleRate);
 
-    audio->limiterRelease = expf(-1.0f / (LIMITER_RELEASE_TIME * audio->sampleRate));
-    audio->compressorAttack = 1.0f - expf(-1.0f / (COMPRESSOR_ATTACK_TIME * audio->sampleRate));
-    audio->compressorRelease = 1.0f - expf(-1.0f / (COMPRESSOR_RELEASE_TIME * audio->sampleRate));
+    audio->range = AUDIO_FULL_SCALE_PA;
+    audio->rangeAttack = 1.0f - expf(-1.0f / (RANGE_ATTACK_TIME * audio->sampleRate));
+    audio->rangeRelease = expf(-1.0f / (RANGE_RELEASE_TIME * audio->sampleRate));
+    audio->levelCoefficient = 1.0f - expf(-1.0f / (LEVEL_TIME * audio->sampleRate));
 }
 
 Acoustics *audio_lock(Audio *audio)

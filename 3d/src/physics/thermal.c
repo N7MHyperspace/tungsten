@@ -27,12 +27,21 @@ static float tet_temperature(const PhysicsWorld *world, int t)
 void physics_thermal_add_body(PhysicsWorld *world, int body)
 {
     const PhysicsBody *b = &world->bodies[body];
-    const PhysicsMaterial *material = physics_material_get(b->material);
 
     for (int i = b->firstNode; i < b->firstNode + b->nodeCount; ++i)
     {
         world->temperature[i] = world->thermal.ambient;
-        world->heatCapacity[i] = world->mass[i] * material->specificHeat;
+        world->heatCapacity[i] = 0.0f;
+    }
+
+    /* Lumped heat capacity: a quarter of each element's m c_p (its own material). */
+    for (int t = b->firstTet; t < b->firstTet + b->tetCount; ++t)
+    {
+        const PhysicsMaterial *material = physics_material_get((PhysicsMaterialId)world->tetMaterial[t]);
+        float quarter = 0.25f * material->density * world->restVolumeReference[t] * material->specificHeat;
+
+        for (int k = 0; k < 4; ++k)
+            world->heatCapacity[world->tets[t][k]] += quarter;
     }
 }
 
@@ -62,6 +71,9 @@ static float elastic_energy(const PhysicsWorld *world)
 
     for (int t = 0; t < world->tetCount; ++t)
     {
+        /* Rigid bodies: their elastic energy is modal (float noise at true E is not strain). */
+        if (world->bodies[world->tetBody[t]].dynamics == PHYSICS_DYNAMICS_RIGID)
+            continue;
         Mat3 F = physics_world_deformation(world, world->position, t);
 
         energy += world->restVolume[t] * neohookean_energy(F, world->tetMu[t], world->tetLambda[t]);
@@ -84,48 +96,67 @@ float physics_thermal_update_materials(PhysicsWorld *world)
     for (int b = 0; b < world->bodyCount; ++b)
     {
         const PhysicsBody *body = &world->bodies[b];
-        PhysicsMaterial material = *physics_material_get(body->material);
 
-        float limitedModulus = physics_world_young_modulus(world, body->material, !xpbd);
-        float baseBeta = physics_body_damping(world, b);
+        /*
+         * Rigid bodies keep their true stiffness: no solver integrates
+         * their elements; the elastic energy the books read from them is
+         * the real one (tiny, from the modal deflection).
+         */
+        bool rigid = body->dynamics == PHYSICS_DYNAMICS_RIGID;
 
-        if (xpbd)
-        {
-            /* Resolvable stiffness: E <= rho (resolution L / h)^2. */
-            double volume = 0.0;
+        float baseBeta = rigid ? 0.0f : physics_body_damping(world, b);
 
-            for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
-                volume += world->restVolumeReference[t];
+        /* Element size, for XPBD's resolvable stiffness. */
+        double volume = 0.0;
 
-            float size = cbrtf(6.0f * (float)(volume / (body->tetCount > 0 ? body->tetCount : 1)));
-            float reach = world->settings.xpbdResolution * size / substep;
+        for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
+            volume += world->restVolumeReference[t];
 
-            limitedModulus = fminf(limitedModulus, material.density * reach * reach);
-        }
-
-        float poisson = material.poissonRatio;
-
-        if (limited && world->settings.poissonLimit > 0.0f)
-            poisson = fminf(poisson, world->settings.poissonLimit);
+        float size = cbrtf(6.0f * (float)(volume / (body->tetCount > 0 ? body->tetCount : 1)));
+        float reach = world->settings.xpbdResolution * size / substep;
 
         for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
         {
+            PhysicsMaterialId id = (PhysicsMaterialId)world->tetMaterial[t];
+            const PhysicsMaterial *material = physics_material_get(id);
+
+            float limitedModulus = rigid ? material->youngModulus : physics_world_young_modulus(world, id, !xpbd);
+
+            /* XPBD: resolvable stiffness, E <= rho (resolution L / h)^2. */
+            if (xpbd && !rigid)
+                limitedModulus = fminf(limitedModulus, material->density * reach * reach);
+
+            float poisson = material->poissonRatio;
+
+            if (limited && !rigid && world->settings.poissonLimit > 0.0f)
+                poisson = fminf(poisson, world->settings.poissonLimit);
+
             float temperature = world->thermal.enabled ? tet_temperature(world, t) : ambient;
+
+            /*
+             * Rigid bodies' elements are independent of the solver: only
+             * a temperature change (> 1 mK) needs an update.
+             */
+            if (rigid && fabsf(temperature - world->tetTemperatureUsed[t]) < 1.0e-3f)
+                continue;
+
+            world->tetTemperatureUsed[t] = temperature;
+
             float delta = temperature - ambient;
 
             /* Thermal expansion: the rest shape scales by (1 + alpha dT). */
-            float scale = 1.0f + material.thermalExpansion * delta;
+            float scale = 1.0f + material->thermalExpansion * delta;
 
             world->restInverse[t] = mat3_scale(world->restInverseReference[t], 1.0f / scale);
             world->restVolume[t] = world->restVolumeReference[t] * scale * scale * scale;
 
             /* Temperature-dependent modulus and damping. */
-            float e = limitedModulus * physics_thermal_modulus_factor(&material, temperature, ambient);
+            float e = limitedModulus * physics_thermal_modulus_factor(material, temperature, ambient);
 
             world->tetMu[t] = e / (2.0f * (1.0f + poisson));
             world->tetLambda[t] = e * poisson / ((1.0f + poisson) * (1.0f - 2.0f * poisson));
 
-            float dampingFactor = fmaxf(1.0f + material.dampingTemperatureCoefficient * delta, 0.1f);
+            float dampingFactor = fmaxf(1.0f + material->dampingTemperatureCoefficient * delta, 0.1f);
 
             world->tetBeta[t] = baseBeta * dampingFactor;
         }
@@ -168,7 +199,7 @@ static const PhysicsMaterial *anchor_material(const PhysicsWorld *world, const P
 {
     PhysicsMaterialId id = c->kind == PHYSICS_CONTACT_PLANE
         ? world->boundaryMaterial
-        : world->bodies[world->triangleBody[c->triangle]].material;
+        : (PhysicsMaterialId)world->triangleMaterial[c->triangle];
 
     return physics_material_get(id);
 }
@@ -212,7 +243,7 @@ static float damping_power(const PhysicsWorld *world, int t)
 /* Impact losses at a contact go mostly into the more compliant side. */
 static void deposit_impact(PhysicsWorld *world, const PhysicsContact *c, double energy, double *walls)
 {
-    const PhysicsMaterial *self = physics_material_get(world->bodies[world->nodeBody[c->node]].material);
+    const PhysicsMaterial *self = physics_material_get((PhysicsMaterialId)world->nodeMaterial[c->node]);
     double share = contact_energy_share(self, anchor_material(world, c));
 
     deposit(world, c->node, energy * share, walls);
@@ -222,7 +253,7 @@ static void deposit_impact(PhysicsWorld *world, const PhysicsContact *c, double 
 /* Friction heat at a contact, shared by effusivity (Blok's partition). */
 static void deposit_friction(PhysicsWorld *world, const PhysicsContact *c, double energy, double *walls)
 {
-    const PhysicsMaterial *self = physics_material_get(world->bodies[world->nodeBody[c->node]].material);
+    const PhysicsMaterial *self = physics_material_get((PhysicsMaterialId)world->nodeMaterial[c->node]);
     float es = effusivity(self);
     float ea = effusivity(anchor_material(world, c));
     double share = es / (es + ea);
@@ -346,6 +377,96 @@ static void add_heat_sources(PhysicsWorld *world, float dt, double dissipated, d
 /* Heat transfer                                                      */
 /* ---------------------------------------------------------------- */
 
+/*
+ * Conduction inside bodies, q_i = -k V sum_j (b_i . b_j) T_j per element,
+ * integrated explicitly in as many substeps as stability needs
+ * (dt_sub * G_i / C_i <= 1 for every node, G_i its total conductance).
+ * Small, highly conductive elements (5 mm copper) need tens of
+ * substeps. Each substep conserves the stored heat exactly.
+ */
+static void conduct_elements(PhysicsWorld *world, float dt)
+{
+    int n = world->nodeCount;
+    int m = world->tetCount;
+
+    Vec3 (*gradients)[4] = malloc(sizeof(Vec3[4]) * (size_t)(m > 0 ? m : 1));
+    float *kv = malloc(sizeof(float) * (size_t)(m > 0 ? m : 1));
+    double *diagonal = calloc((size_t)(n > 0 ? n : 1), sizeof(double));
+    double *flow = malloc(sizeof(double) * (size_t)(n > 0 ? n : 1));
+
+    if (gradients == NULL || kv == NULL || diagonal == NULL || flow == NULL)
+    {
+        free(gradients); free(kv); free(diagonal); free(flow);
+        return;
+    }
+
+    for (int t = 0; t < m; ++t)
+    {
+        const PhysicsMaterial *material = physics_material_get((PhysicsMaterialId)world->tetMaterial[t]);
+
+        physics_tet_shape_gradients(world, t, gradients[t]);
+        kv[t] = material->thermalConductivity * world->restVolume[t];
+
+        for (int i = 0; i < 4; ++i)
+            diagonal[world->tets[t][i]] += (double)kv[t] * vec3_dot(gradients[t][i], gradients[t][i]);
+    }
+
+    /* Each body takes the substeps its own elements need (bodies only touch through contacts). */
+    int most = 1;
+
+    for (int b = 0; b < world->bodyCount; ++b)
+    {
+        const PhysicsBody *body = &world->bodies[b];
+        double ratio = 0.0;
+
+        for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+            if (world->heatCapacity[i] > 0.0f)
+                ratio = fmax(ratio, (double)dt * diagonal[i] / world->heatCapacity[i]);
+
+        int substeps = (int)ceil(ratio);
+
+        if (substeps < 1)
+            substeps = 1;
+
+        if (substeps > 256)
+            substeps = 256;
+
+        if (substeps > most)
+            most = substeps;
+
+        double h = (double)dt / substeps;
+
+        for (int s = 0; s < substeps; ++s)
+        {
+            for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+                flow[i] = 0.0;
+
+            for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
+            {
+                const int *v = world->tets[t];
+
+                for (int i = 0; i < 4; ++i)
+                {
+                    double q = 0.0;
+
+                    for (int j = 0; j < 4; ++j)
+                        q -= (double)(kv[t] * vec3_dot(gradients[t][i], gradients[t][j])) * world->temperature[v[j]];
+
+                    flow[v[i]] += q;
+                }
+            }
+
+            for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+                if (world->heatCapacity[i] > 0.0f)
+                    world->temperature[i] += h * flow[i] / world->heatCapacity[i];
+        }
+    }
+
+    world->thermal.conductionSubsteps = most;
+
+    free(gradients); free(kv); free(diagonal); free(flow);
+}
+
 static void conduct(PhysicsWorld *world, float dt, double *flow, double *walls)
 {
     PhysicsThermal *th = &world->thermal;
@@ -354,28 +475,7 @@ static void conduct(PhysicsWorld *world, float dt, double *flow, double *walls)
 
     memset(flow, 0, sizeof(double) * (size_t)n);
 
-    /* Inside bodies: q_i = -k V sum_j (b_i . b_j) T_j per element. */
-    for (int t = 0; t < world->tetCount; ++t)
-    {
-        const int *v = world->tets[t];
-        const PhysicsMaterial *m = physics_material_get(world->bodies[world->tetBody[t]].material);
-
-        Vec3 b[4];
-
-        physics_tet_shape_gradients(world, t, b);
-
-        float kv = m->thermalConductivity * world->restVolume[t];
-
-        for (int i = 0; i < 4; ++i)
-        {
-            double q = 0.0;
-
-            for (int j = 0; j < 4; ++j)
-                q -= (double)(kv * vec3_dot(b[i], b[j])) * world->temperature[v[j]];
-
-            flow[v[i]] += q;
-        }
-    }
+    /* Inside bodies: conduct_elements() (substepped for stability). */
 
     /* Through contacts: constriction conductance G = 2 a k_harmonic. */
     for (int i = 0; i < world->contactCount; ++i)
@@ -385,7 +485,7 @@ static void conduct(PhysicsWorld *world, float dt, double *flow, double *walls)
         if (!c->active || c->normalForce <= 0.0f)
             continue;
 
-        const PhysicsMaterial *self = physics_material_get(world->bodies[world->nodeBody[c->node]].material);
+        const PhysicsMaterial *self = physics_material_get((PhysicsMaterialId)world->nodeMaterial[c->node]);
         const PhysicsMaterial *other = anchor_material(world, c);
 
         double modulus = contact_effective_modulus(self, other);
@@ -430,7 +530,7 @@ static void conduct(PhysicsWorld *world, float dt, double *flow, double *walls)
     for (int f = 0; f < world->triangleCount; ++f)
     {
         const int *t = world->triangles[f];
-        const PhysicsMaterial *m = physics_material_get(world->bodies[world->triangleBody[f]].material);
+        const PhysicsMaterial *m = physics_material_get((PhysicsMaterialId)world->triangleMaterial[f]);
 
         Vec3 a = world->position[t[0]];
         float area = 0.5f * vec3_length(vec3_cross(vec3_sub(world->position[t[1]], a),
@@ -495,6 +595,7 @@ void physics_thermal_step(PhysicsWorld *world, float dt, double dissipated)
 
     if (flow != NULL)
     {
+        conduct_elements(world, dt);
         conduct(world, dt, flow, &walls);
         free(flow);
     }

@@ -15,8 +15,8 @@
  * sound can actually be heard, so the simulation can wait for it.
  *
  * The callback renders the acoustics engine (sound/acoustics.h), then
- * converts pressure at the ears to samples with a compressor and a
- * peak limiter. The simulation feeds the engine under audio_lock().
+ * maps pressure at the ears onto the human hearing range (see
+ * audio_master). The simulation feeds the engine under audio_lock().
  */
 
 typedef struct
@@ -27,11 +27,14 @@ typedef struct
 
     Acoustics acoustics;
 
-    float compressorLevel;              /* mean square, smoothed       */
-    float compressorAttack;
-    float compressorRelease;
-    float limiterEnvelope;
-    float limiterRelease;
+    /* Hearing range: the pressure mapped to full scale, Pa (adapts upwards to loud sounds). */
+    float range;
+    float rangeAttack;                  /* per-sample factors          */
+    float rangeRelease;
+
+    /* Hearing threshold gate: short-term rms level, Pa^2. */
+    float level[2];
+    float levelCoefficient;
 
 } Audio;
 
@@ -52,8 +55,19 @@ Acoustics *audio_lock(Audio *audio);
 void audio_unlock(Audio *audio);
 
 /*
- * Pressure at the ears (Pa) -> output samples, in place: the
- * listener's sensitivity, compressor and limiter. Exposed for tests.
+ * Pressure at the ears (Pa) -> output samples, in place.
+ *
+ *   - Linear inside the hearing range: full scale is AUDIO_FULL_SCALE_PA
+ *     (100 dB SPL) at maximum system volume, so levels keep their real
+ *     ratios (no compression).
+ *   - Below the threshold of hearing (20 uPa, 0 dB SPL) nothing is heard.
+ *   - Louder than the range: the whole range shifts up within
+ *     milliseconds (like the ear's acoustic reflex) and comes back over
+ *     seconds (like the recovery of a temporary threshold shift); the
+ *     threshold shifts with it, so quiet sounds right after a bang are
+ *     not heard either.
+ *
+ * Exposed for tests.
  */
 void audio_master(Audio *audio, float *stereo, int frames);
 

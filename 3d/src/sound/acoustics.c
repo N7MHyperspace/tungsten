@@ -333,6 +333,33 @@ void acoustics_update_body(Acoustics *acoustics, const SoundBody *source)
 }
 
 /* Sum of coupling^2 / modal mass: how easily the contact point moves. */
+/*
+ * Stability budget the modes coupled at a point leave for a contact.
+ * Symplectic Euler on m x'' + c x' + k x = 0 is stable while
+ * w^2 dt^2 + 2 (c/m) dt < 4. Each coupled mode already uses its own
+ * w^2 dt^2 and damping; the contact may only add what remains
+ * (dimensionless, in units of 1 / dt^2).
+ */
+static float stability_budget(const AcousticBody *body, const float *coupling, float dt)
+{
+    if (body == NULL)
+        return 4.0f;
+
+    float budget = 4.0f;
+
+    for (int i = 0; i < body->modeCount; ++i)
+    {
+        if (coupling[i] == 0.0f)
+            continue;
+
+        float used = body->omegaSquared[i] * dt * dt + body->damping[i] * dt;
+
+        budget = fminf(budget, 4.0f - used);
+    }
+
+    return fmaxf(budget, 0.0f);
+}
+
 static float point_mobility(const AcousticBody *body, const float *coupling)
 {
     if (body == NULL)
@@ -407,10 +434,22 @@ void acoustics_update_contact(Acoustics *acoustics, const SoundContact *source)
         point_mobility(a, source->normalCouplingA) +
         point_mobility(b, source->normalCouplingB);
 
+    contact->rawStiffness = source->stiffness;
+    contact->rawDamping = source->damping + source->groundDamping;
+
     if (normalMobility > 0.0f)
     {
-        float maxStiffness = STABILITY_MARGIN * 4.0f / (dt * dt * normalMobility);
-        float maxDamping = STABILITY_MARGIN * 2.0f / (dt * normalMobility);
+        /*
+         * (Refined in acoustics_end_step, where the budget is shared
+         * among all contacts of a body.) What the coupled modes leave (high modes near 16 kHz already
+         * use ~3 of the 4), shared half to stiffness, half to damping.
+         * Without this, a contact on a 11 kHz mode pushed it past the
+         * stability limit and the scene "rang" at 160 dB at rest.
+         */
+        float budget = STABILITY_MARGIN * fminf(stability_budget(a, source->normalCouplingA, dt),
+                                                stability_budget(b, source->normalCouplingB, dt));
+        float maxStiffness = 0.5f * budget / (dt * dt * normalMobility);
+        float maxDamping = 0.5f * budget / (2.0f * dt * normalMobility);
 
         contact->parameters.stiffness = fminf(source->stiffness, maxStiffness);
         contact->parameters.damping =
@@ -495,6 +534,50 @@ void acoustics_end_step(Acoustics *acoustics)
     {
         if (!acoustics->contacts[i].touched)
             acoustics->contacts[i].active = false;
+    }
+
+    /*
+     * Share each body's stability budget among all contacts acting on
+     * it: two contacts each taking the whole budget (a bar on the floor
+     * and on a beam) pushed its modes past the limit again.
+     */
+    int count[ACOUSTICS_MAX_BODIES] = {0};
+
+    for (int i = 0; i < ACOUSTICS_MAX_CONTACTS; ++i)
+    {
+        const AcousticContact *c = &acoustics->contacts[i];
+
+        if (!c->active)
+            continue;
+
+        if (c->bodyA >= 0) count[c->bodyA]++;
+        if (c->bodyB >= 0) count[c->bodyB]++;
+    }
+
+    float dt = acoustics->timeStep;
+
+    for (int i = 0; i < ACOUSTICS_MAX_CONTACTS; ++i)
+    {
+        AcousticContact *c = &acoustics->contacts[i];
+
+        if (!c->active)
+            continue;
+
+        const AcousticBody *a = c->bodyA >= 0 ? &acoustics->bodies[c->bodyA] : NULL;
+        const AcousticBody *b = c->bodyB >= 0 ? &acoustics->bodies[c->bodyB] : NULL;
+
+        float mobility = point_mobility(a, c->parameters.normalCouplingA) +
+                         point_mobility(b, c->parameters.normalCouplingB);
+
+        if (mobility <= 0.0f)
+            continue;
+
+        float shareA = a != NULL ? stability_budget(a, c->parameters.normalCouplingA, dt) / (float)count[c->bodyA] : 4.0f;
+        float shareB = b != NULL ? stability_budget(b, c->parameters.normalCouplingB, dt) / (float)count[c->bodyB] : 4.0f;
+        float budget = STABILITY_MARGIN * fminf(shareA, shareB);
+
+        c->parameters.stiffness = fminf(c->rawStiffness, 0.5f * budget / (dt * dt * mobility));
+        c->parameters.damping = fminf(c->rawDamping, 0.5f * budget / (2.0f * dt * mobility));
     }
 
     for (int i = 0; i < ACOUSTICS_MAX_BODIES; ++i)

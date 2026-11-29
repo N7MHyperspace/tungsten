@@ -5,9 +5,14 @@ with Emscripten, rendered with WebGL2 through SDL2. The goal is soft bodies
 simulated by a custom physics library, thermal energy that changes their
 mechanical properties, and sound that comes directly from the physics.
 
-> **Status: phase 4 of 4.** A custom soft-body physics library with three
-> interchangeable solvers runs the scene: six boxes of real materials fall,
-> collide, stack and can be dragged with a spring. Every body carries heat:
+> **Status: phase 5 done; phases 6-9 planned ([roadmap](docs/roadmap.md)).**
+> A workshop of real, manufacturable objects (steel rod, aluminium I-beam,
+> copper bus bar, oak plank, rubber puck, PTFE sheet, a 12 V lead-acid
+> battery, EPS foam, a silicone gel pad) falls, collides, comes to rest and
+> can be dragged with a spring. Each body gets the right solver
+> automatically: rigid + vibration modes for everything too stiff for a
+> 60 Hz soft-body solver, tetrahedral FEM (three interchangeable solvers)
+> for the soft gel pad. Every body carries heat:
 > friction, damping and impacts warm it, heat conducts through bodies and
 > contacts, and temperature changes the materials. Every body sounds: its
 > vibration modes come from its own mesh and material, the solver's
@@ -45,7 +50,7 @@ Run from this `3d/` folder in a Linux/WSL shell.
 | **Left mouse** drag | Pull an object with a spring (on a plane facing you, at the grabbed depth) |
 | **1** / **2** / **3** | Solver: XPBD / energy-momentum / Vertex Block Descent (switch any time) |
 | **R** | Reset the scene |
-| **H** (hold) | Heat gun (50 kW) on the surface under the cursor |
+| **H** (hold) | Heat gun (1.5 kW, a hand-held hot-air gun) on the surface under the cursor |
 | **T** | Temperature view (dark blue = room temperature, then red, orange, yellow, white at +300 K) |
 
 Keys are read by **physical position**, so both keyboard layouts work
@@ -208,7 +213,29 @@ flowchart TB
 The world owns all state; solvers only own caches. That is why switching
 solver (keys 1/2/3) never changes the scene, only the algorithm.
 
-### The three solvers
+### Rigid + modal solver and automatic selection (phase 5)
+
+At real sizes a soft-body solver stepping at 60 Hz cannot resolve elastic
+waves (steel would need 1.5 us substeps), and real objects of this size do
+not visibly wobble anyway. Each body's dynamics is chosen automatically:
+
+- **rigid + modal** when its stiffest element is above what the active
+  soft solver resolves at its element size and step: rigid motion with
+  substepped XPBD rigid-body contacts and friction (Mueller et al. 2020),
+  the gyroscopic term by the implicit midpoint rule, and quasi-static
+  deflection of its lowest vibration modes under contact loads;
+- **soft** (FEM, one of the three solvers below) otherwise; in the
+  workshop, only the silicone gel pad.
+
+Soft and rigid bodies meet through a compliance set by the soft
+material's local stiffness, used by both sides. Shapes come from a
+geometry builder (`physics/shape.h`: boxes, cylinders, spheres, extruded
+profiles such as an I-beam, unions and cuts, a material per region) and a
+material bank with mechanical, thermal, acoustic and electrical
+properties. Design, measured results and limitations:
+[docs/phase5.md](docs/phase5.md).
+
+### The three soft-body solvers
 
 | | XPBD + FEM | Energy-momentum FEM | Vertex Block Descent |
 |---|---|---|---|
@@ -390,13 +417,11 @@ air, with its own heat capacity, loses heat to the walls.
 
 ### Honest limitations
 
-- **Heat is slow at this scale, as in reality.** The bodies weigh 30 to
-  2750 kg, so friction from dragging warms a contact by fractions of a
-  kelvin, and heat diffuses over centimetres per minute. The heat gun is
-  50 kW (an industrial burner) so that effects show within seconds; mesh
-  nodes 20 cm apart still spread its heat over several kilograms.
-- **Mesh resolution.** One temperature per node, nodes 20 cm apart: hot
-  spots are as wide as an element.
+- **Heat is slow, as in reality.** Friction from dragging warms a contact
+  by fractions of a kelvin, and heat diffuses over centimetres per minute;
+  the 1.5 kW heat gun warms the small objects within seconds.
+- **Mesh resolution.** One temperature per node, nodes 5 to 30 mm apart:
+  hot spots are as wide as an element.
 - **XPBD contacts are not energy-consistent.** During impacts they create a
   few hundred joules; the ledger absorbs it, so heat is still correct, but
   the energy-momentum solver is the one to use for energy studies.
@@ -496,3 +521,5 @@ Written before the implementation, then measured:
 | 2 | Custom soft-body physics library: tetrahedral FEM bodies, three interchangeable solvers behind one interface (XPBD, energy-momentum, Vertex Block Descent), collisions with the room and between bodies, left-drag spring, energy and momentum tests | **done** |
 | 3 | Thermal energy in every volume: heat from friction, damping and impacts with exact energy books; conduction inside and between bodies, into the walls; convection and radiation; expansion, temperature-dependent stiffness and damping, glass transition; heat gun and temperature view | **done** |
 | 4 | Audio from the physics itself: vibration modes computed from each body's own tetrahedral mesh (stiffness and mass, so temperature changes the pitch), driven directly by the solver's contact forces, impacts and friction; vibration passing between touching bodies; sound travelling through the room's air with wall reflections to the listener at the camera | **done** |
+| 5 | Engine foundations: geometry builder, material bank (with electrical properties), material per element, scalable modal analysis (Lanczos), rigid + modal solver, automatic solver choice, realistic workshop scene ([details](docs/phase5.md)) | **done** |
+| 6-9 | Sliding sound and regime maps; charges, triboelectricity, sparks; currents, battery, arcs; magnetism ([roadmap](docs/roadmap.md)). New needs (air as a compressible medium, explosions, radiation, instruments, assets, fittings and functional parts) are collected in [docs/needs.md](docs/needs.md) and will reshape this plan | planned |

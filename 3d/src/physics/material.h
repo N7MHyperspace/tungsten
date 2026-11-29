@@ -9,7 +9,8 @@
  * kinetic friction) and later the thermal and acoustic models are all
  * derived from them.
  *
- * Values are typical engineering figures at room temperature.
+ * Values are typical engineering figures at room temperature
+ * (PHYSICS_MATERIAL_PLASTIC is ABS).
  */
 
 typedef enum
@@ -21,6 +22,13 @@ typedef enum
     PHYSICS_MATERIAL_PLASTIC,
     PHYSICS_MATERIAL_RUBBER,
     PHYSICS_MATERIAL_CONCRETE,
+    PHYSICS_MATERIAL_COPPER,
+    PHYSICS_MATERIAL_LEAD,
+    PHYSICS_MATERIAL_POLYPROPYLENE,
+    PHYSICS_MATERIAL_PTFE,
+    PHYSICS_MATERIAL_EPS_FOAM,
+    PHYSICS_MATERIAL_SILICONE_GEL,
+    PHYSICS_MATERIAL_LEAD_ACID_CELL,
 
     PHYSICS_MATERIAL_COUNT
 
@@ -85,6 +93,19 @@ typedef struct
      */
     float softeningTemperature;            /* K                      */
     float softeningWidth;                  /* K                      */
+
+    /*
+     * Electrical properties (used from phase 7). Metals: resistivity
+     * rises with temperature, rho(T) = rho0 (1 + a (T - T0)); their
+     * permittivity and dielectric strength are not meaningful (0).
+     * Insulators: volume resistivity (sets how fast deposited charge
+     * leaks away, tau = epsilon / sigma), relative permittivity and the
+     * field at which they break down.
+     */
+    float resistivity;                      /* Ohm m                  */
+    float resistivityTemperatureCoefficient;/* a, 1/K                 */
+    float relativePermittivity;             /* epsilon_r              */
+    float dielectricStrength;               /* V/m, 0 = conductor     */
 
 } PhysicsMaterial;
 

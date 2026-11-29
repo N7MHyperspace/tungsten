@@ -1,9 +1,12 @@
 #include "world/room.h"
 
+#include "world/workshop.h"
+
 void room_init_default(Room *room)
 {
-    room->min = vec3(-6.0f, 0.0f, -6.0f);
-    room->max = vec3(6.0f, 5.0f, 6.0f);
+    /* The workshop: 4 m x 2.7 m x 3 m (world/workshop.h). */
+    room->min = vec3(WORKSHOP_MIN_X, 0.0f, WORKSHOP_MIN_Z);
+    room->max = vec3(WORKSHOP_MAX_X, WORKSHOP_HEIGHT, WORKSHOP_MAX_Z);
 
     room->floorColor = vec3(0.34f, 0.33f, 0.31f);
     room->wallColor = vec3(0.55f, 0.55f, 0.53f);

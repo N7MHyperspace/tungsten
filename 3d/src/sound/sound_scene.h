@@ -7,7 +7,7 @@
 #include "physics/mat3.h"
 #include "physics/world.h"
 #include "sound/acoustics.h"
-#include "sound/modal.h"
+#include "physics/modal.h"
 
 /*
  * Bridge from the physics to the acoustics engine.
@@ -63,7 +63,7 @@ typedef struct
 } SoundScene;
 
 /* Modal analysis of every body (call after the bodies are created). */
-bool sound_scene_init(SoundScene *sound, const PhysicsWorld *world, float sampleRate);
+bool sound_scene_init(SoundScene *sound, PhysicsWorld *world, float sampleRate);
 void sound_scene_destroy(SoundScene *sound);
 
 /*

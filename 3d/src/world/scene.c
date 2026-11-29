@@ -1,33 +1,11 @@
 #include "world/scene.h"
 
 #include <SDL.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* Element size of the soft-body meshes, m. */
-#define CELL_SIZE 0.2f
-
-typedef struct
-{
-    Vec3 center;
-    Vec3 size;
-    Vec3 axis;              /* initial rotation axis (unnormalized) */
-    float angle;            /* rad                                    */
-    PhysicsMaterialId material;
-    Vec3 color;             /* linear RGB                             */
-
-} BodyDefinition;
-
-/* Dropped from different heights so they collide on the way down. */
-static const BodyDefinition BODIES[] = {
-    {{-2.0f, 1.2f, -2.5f}, {0.50f, 1.20f, 0.50f}, {0, 0, 1}, 0.15f, PHYSICS_MATERIAL_WOOD,     {0.03f, 0.35f, 0.27f}},
-    {{ 1.5f, 1.6f, -2.0f}, {1.00f, 0.35f, 0.60f}, {1, 0, 0}, 0.20f, PHYSICS_MATERIAL_ALUMINUM, {0.82f, 0.55f, 0.15f}},
-    {{ 0.0f, 2.2f, -3.5f}, {0.80f, 0.80f, 0.80f}, {1, 1, 0}, 0.35f, PHYSICS_MATERIAL_RUBBER,   {0.79f, 0.04f, 0.06f}},
-    {{-0.5f, 0.9f, -1.0f}, {1.40f, 0.50f, 0.50f}, {0, 1, 0}, 0.30f, PHYSICS_MATERIAL_STEEL,    {0.06f, 0.20f, 0.34f}},
-    {{ 2.5f, 2.8f, -3.5f}, {0.60f, 0.60f, 0.60f}, {1, 0, 1}, 0.50f, PHYSICS_MATERIAL_PLASTIC,  {0.91f, 0.36f, 0.12f}},
-    {{ 0.0f, 3.4f, -1.2f}, {0.30f, 0.45f, 0.30f}, {0, 0, 1}, 0.60f, PHYSICS_MATERIAL_GLASS,    {0.33f, 0.11f, 0.78f}},
-};
-
-#define BODY_COUNT (int)(sizeof(BODIES) / sizeof(BODIES[0]))
+#include "physics/thermal.h"
+#include "world/workshop.h"
 
 static void remember_balance(Scene *scene)
 {
@@ -37,19 +15,43 @@ static void remember_balance(Scene *scene)
     scene->initialBalance = energy.balance;
 }
 
-static void populate(Scene *scene)
+static void save_initial_state(Scene *scene)
 {
-    physics_world_clear(&scene->physics);
+    PhysicsWorld *w = &scene->physics;
+    size_t n = (size_t)w->nodeCount;
 
-    for (int i = 0; i < BODY_COUNT; ++i)
+    free(scene->savedPosition);
+    free(scene->savedVelocity);
+    free(scene->savedTemperature);
+
+    scene->savedNodes = w->nodeCount;
+    scene->savedPosition = malloc(sizeof(Vec3) * n);
+    scene->savedVelocity = malloc(sizeof(Vec3) * n);
+    scene->savedTemperature = malloc(sizeof(double) * n);
+
+    if (scene->savedPosition == NULL || scene->savedVelocity == NULL || scene->savedTemperature == NULL)
     {
-        const BodyDefinition *d = &BODIES[i];
-
-        physics_world_add_box(&scene->physics, d->center, d->size,
-                              quat_axis_angle(d->axis, d->angle), CELL_SIZE,
-                              d->material, d->color);
+        scene->savedNodes = 0;
+        return;
     }
 
+    memcpy(scene->savedPosition, w->position, sizeof(Vec3) * n);
+    memcpy(scene->savedVelocity, w->velocity, sizeof(Vec3) * n);
+    memcpy(scene->savedTemperature, w->temperature, sizeof(double) * n);
+    memcpy(scene->savedRigid, w->rigid, sizeof(w->rigid));
+    scene->savedThermal = w->thermal;
+}
+
+static void populate(Scene *scene)
+{
+    int bodies[WORKSHOP_OBJECT_COUNT];
+
+    physics_world_clear(&scene->physics);
+
+    if (!workshop_populate(&scene->physics, bodies))
+        SDL_Log("The workshop scene could not be built completely");
+
+    save_initial_state(scene);
     remember_balance(scene);
 }
 
@@ -71,6 +73,10 @@ bool scene_init(Scene *scene, const Room *room)
 
 void scene_destroy(Scene *scene)
 {
+    free(scene->savedPosition);
+    free(scene->savedVelocity);
+    free(scene->savedTemperature);
+
     mesh_destroy(&scene->mesh);
     mesh_builder_free(&scene->builder);
     physics_world_destroy(&scene->physics);
@@ -79,7 +85,30 @@ void scene_destroy(Scene *scene)
 void scene_reset(Scene *scene)
 {
     scene_release(scene);
-    populate(scene);
+
+    PhysicsWorld *w = &scene->physics;
+
+    if (scene->savedNodes != w->nodeCount)
+    {
+        populate(scene);
+        return;
+    }
+
+    size_t n = (size_t)w->nodeCount;
+
+    memcpy(w->position, scene->savedPosition, sizeof(Vec3) * n);
+    memcpy(w->previous, scene->savedPosition, sizeof(Vec3) * n);
+    memcpy(w->velocity, scene->savedVelocity, sizeof(Vec3) * n);
+    memcpy(w->temperature, scene->savedTemperature, sizeof(double) * n);
+    memcpy(w->rigid, scene->savedRigid, sizeof(w->rigid));
+    w->thermal = scene->savedThermal;
+    w->contactCount = 0;
+    w->heater.active = false;
+    w->time = 0.0;
+
+    /* Materials follow the restored temperatures. */
+    physics_thermal_update_materials(w);
+    remember_balance(scene);
 }
 
 void scene_set_solver(Scene *scene, PhysicsSolverKind kind)
@@ -187,7 +216,8 @@ void scene_draw(Scene *scene, Renderer *renderer)
     /* Drag spring: markers at the grabbed point and at the target. */
     if (w->drag.active)
     {
-        Vec3 half = vec3(0.025f, 0.025f, 0.025f);
+        /* 12 mm markers: the workshop's objects are centimetres to decimetres. */
+        Vec3 half = vec3(0.006f, 0.006f, 0.006f);
 
         mesh_builder_add_box(builder, physics_world_drag_point(w), half, vec3(1.0f, 1.0f, 1.0f));
         mesh_builder_add_box(builder, w->drag.target, half, vec3(1.0f, 0.85f, 0.2f));

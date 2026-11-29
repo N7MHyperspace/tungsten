@@ -51,6 +51,9 @@ typedef struct
     int cgIterations;
     float cgTolerance;              /* relative residual                       */
 
+    /* Rigid + modal */
+    int rigidSubsteps;
+
     /* VBD */
     int vbdSubsteps;
     int vbdIterations;
@@ -94,10 +97,52 @@ typedef struct
 
 } PhysicsSettings;
 
+/*
+ * How a body moves. Soft: tetrahedral FEM in the active soft-body
+ * solver. Rigid: rigid motion plus quasi-static vibration modes (for
+ * bodies too stiff for the soft solver to resolve at its step). Auto:
+ * chosen from the body's materials and element size.
+ */
+typedef enum
+{
+    PHYSICS_DYNAMICS_AUTO,
+    PHYSICS_DYNAMICS_SOFT,
+    PHYSICS_DYNAMICS_RIGID
+
+} PhysicsDynamics;
+
+/* Number of vibration modes the rigid solver keeps for deflection. */
+#define PHYSICS_RIGID_MODES 6
+
 typedef struct
 {
-    PhysicsMaterialId material;
+    Vec3 centre;                    /* centre of mass, m                       */
+    Quat orientation;               /* rest frame -> world                     */
+    Vec3 velocity;                  /* m/s                                     */
+    Vec3 angularVelocity;           /* rad/s, world frame                      */
+
+    Mat3 inertia;                   /* about the centre, rest frame, kg m^2    */
+    Mat3 inverseInertia;
+
+    /* Quasi-static modal deflection (mass-normalized modes, rest frame). */
+    int modeCount;
+    float omegaSquared[PHYSICS_RIGID_MODES];
+    float modal[PHYSICS_RIGID_MODES];
+    const float *shape[PHYSICS_RIGID_MODES];
+
+    /* Reactions from soft bodies (applied during the next step), N*s. */
+    Vec3 pendingImpulse;
+    Vec3 pendingAngularImpulse;
+
+} PhysicsRigidState;
+
+typedef struct
+{
+    PhysicsMaterialId material;     /* main material (largest mass share)      */
     Vec3 color;
+
+    PhysicsDynamics requested;      /* as asked (may be AUTO)                  */
+    PhysicsDynamics dynamics;       /* resolved: SOFT or RIGID                 */
 
     int firstNode, nodeCount;
     int firstTet, tetCount;
@@ -141,6 +186,14 @@ typedef struct
     float frictionPower;            /* W, friction work actually done          */
     float approachSpeed;            /* m/s, closing speed at first touch       */
     bool active;                    /* touching during the step                */
+
+    /*
+     * 0 = hard. Between a soft and a rigid body: the soft side's local
+     * compliance (1 / (E L)), used by BOTH solvers so the two sides see
+     * the same contact force (a hard soft side would give way without
+     * limit under a resting rigid body).
+     */
+    float compliance;               /* m/N                                     */
 
 } PhysicsContact;
 
@@ -199,6 +252,7 @@ typedef struct
     float frictionPower;
     float dampingPower;
     float residualPower;            /* impacts and solver dissipation        */
+    int conductionSubsteps;         /* last step, for diagnostics            */
 
 } PhysicsThermal;
 
@@ -244,6 +298,8 @@ typedef struct PhysicsWorld
     float *inverseMass;
     int *nodeBody;
     unsigned char *surfaceNode;     /* 1 if on a boundary triangle             */
+    int *nodeMaterial;              /* surface material at the node            */
+    Vec3 *restOffset;               /* rest position minus the body's centre   */
     double *temperature;            /* K (double: heat books need ~1e-6 K)     */
     float *heatCapacity;            /* J/K (lumped m c_p)                      */
 
@@ -254,6 +310,7 @@ typedef struct PhysicsWorld
     Mat3 *restInverse;              /* Dm^-1 at the current temperature        */
     float *restVolume;              /* m^3 at the current temperature          */
     int *tetBody;
+    int *tetMaterial;               /* PhysicsMaterialId                       */
 
     /* Reference shape (at the ambient temperature) */
     Mat3 *restInverseReference;
@@ -266,15 +323,20 @@ typedef struct PhysicsWorld
     float *tetMu;                   /* Pa                                      */
     float *tetLambda;               /* Pa                                      */
     float *tetBeta;                 /* stiffness-proportional damping, s       */
+    float *tetTemperatureUsed;      /* temperature of the last material update */
 
     /* Boundary triangles */
     int triangleCount;
     int triangleCapacity;
     int (*triangles)[3];
     int *triangleBody;
+    int *triangleMaterial;
 
     PhysicsBody bodies[PHYSICS_MAX_BODIES];
     int bodyCount;
+
+    PhysicsRigidState rigid[PHYSICS_MAX_BODIES];
+    struct BodyModes *modes[PHYSICS_MAX_BODIES];    /* cached, see physics_world_body_modes */
 
     /* Environment */
     Vec3 gravity;                   /* m/s^2                                   */
@@ -319,6 +381,45 @@ int physics_world_add_box(
     PhysicsMaterialId material,
     Vec3 color
 );
+
+struct TetMesh;
+struct Shape;
+
+/*
+ * Adds a body from a tetrahedral mesh (nodes in the mesh's frame),
+ * placed at `position` with `orientation`. Elements take
+ * mesh->tetMaterial when present, else `material`. Returns the body
+ * index, or -1.
+ */
+int physics_world_add_mesh(
+    PhysicsWorld *world,
+    const struct TetMesh *mesh,
+    Vec3 position,
+    Quat orientation,
+    PhysicsMaterialId material,
+    Vec3 color,
+    PhysicsDynamics dynamics
+);
+
+/* Adds a body from a shape (physics/shape.h); the shape's origin goes to `position`. */
+int physics_world_add_shape(
+    PhysicsWorld *world,
+    const struct Shape *shape,
+    Vec3 position,
+    Quat orientation,
+    Vec3 color,
+    PhysicsDynamics dynamics
+);
+
+/*
+ * The dynamics AUTO resolves to for a body under the active solver:
+ * rigid when its stiffest element is above what the soft solver
+ * resolves at its element size and step.
+ */
+PhysicsDynamics physics_world_auto_dynamics(const PhysicsWorld *world, int body);
+
+/* Vibration modes of a body (computed on first use, then cached). */
+const struct BodyModes *physics_world_body_modes(PhysicsWorld *world, int body);
 
 /* Chooses the solver; the state is kept, only the algorithm changes. */
 bool physics_world_set_solver(PhysicsWorld *world, PhysicsSolverKind kind);

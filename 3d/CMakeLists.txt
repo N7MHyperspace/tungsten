@@ -25,13 +25,15 @@ add_library(tungsten_physics STATIC
     src/physics/solver_implicit.c
     src/physics/solver_vbd.c
     src/physics/thermal.c
+    src/physics/shape.c
+    src/physics/modal.c
+    src/physics/solver_rigid.c
 )
 
 target_include_directories(tungsten_physics PUBLIC src)
 
 # Sound: modal analysis of the meshes and the acoustics engine (no SDL).
 add_library(tungsten_sound STATIC
-    src/sound/modal.c
     src/sound/acoustics.c
     src/sound/sound_scene.c
 )
@@ -56,6 +58,7 @@ add_executable(tungsten
     src/input/input.c
     src/world/room.c
     src/world/scene.c
+    src/world/workshop.c
     src/audio/audio.c
 )
 
@@ -145,6 +148,11 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(thermal_test PRIVATE tungsten_physics)
 
     add_test(NAME thermal COMMAND thermal_test)
+
+    add_executable(phase5_test tests/phase5_test.c src/world/workshop.c)
+    target_link_libraries(phase5_test PRIVATE tungsten_physics)
+
+    add_test(NAME phase5 COMMAND phase5_test)
 
     add_executable(sound_test tests/sound_test.c)
     target_link_libraries(sound_test PRIVATE tungsten_sound tungsten_physics)

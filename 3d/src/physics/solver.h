@@ -29,6 +29,24 @@ PhysicsSolver *physics_solver_xpbd_create(const PhysicsWorld *world);
 PhysicsSolver *physics_solver_implicit_create(const PhysicsWorld *world);
 PhysicsSolver *physics_solver_vbd_create(const PhysicsWorld *world);
 
+/*
+ * Rigid + modal dynamics (solver_rigid.c), for bodies whose dynamics
+ * resolve to PHYSICS_DYNAMICS_RIGID. It runs before the soft solver;
+ * the soft solver then sees rigid nodes as fixed obstacles.
+ */
+void physics_rigid_resolve(PhysicsWorld *world);
+void physics_rigid_step(PhysicsWorld *world, float dt);
+void physics_rigid_write_nodes(PhysicsWorld *world);
+void physics_rigid_update_deflection(PhysicsWorld *world);
+void physics_rigid_collect_reactions(PhysicsWorld *world, float dt);
+bool physics_world_has_dynamics(const PhysicsWorld *world, PhysicsDynamics dynamics);
+
+/* True for contacts the rigid solver handles (rigid node against a wall or a rigid body). */
+bool physics_contact_rigid_owned(const PhysicsWorld *world, const PhysicsContact *contact);
+
+/* Shared compliance of a soft-rigid contact (0 otherwise), m/N. */
+float physics_contact_soft_compliance(const PhysicsWorld *world, const PhysicsContact *contact);
+
 /* ---------------------------------------------------------------- */
 /* Helpers shared by the solvers                                      */
 /* ---------------------------------------------------------------- */

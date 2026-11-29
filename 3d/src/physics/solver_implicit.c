@@ -251,7 +251,7 @@ static float penalty_stiffness(float k, float gap)  /* d2E/dgap2 */
  * `residual`), for the end positions x1 = world->position:
  *   R = 2/h^2 M (x1 - x0 - h v0) - M g + gradE(x0, x1) + damping/friction(v_mid)
  */
-static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *residual, bool record)
+static void residual_full(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *residual, bool record)
 {
 
     const Vec3 *x1 = world->position;
@@ -420,8 +420,8 @@ static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *r
 }
 
 /* Approximate Jacobian of the residual times `in` (stiffness at xm). */
-static void jacobian_product(ImplicitSolver *s, PhysicsWorld *world, float h,
-                             const Vec3 *in, Vec3 *out)
+static void jacobian_full(ImplicitSolver *s, PhysicsWorld *world, float h,
+                          const Vec3 *in, Vec3 *out)
 {
     const Vec3 *xm = s->trial;
 
@@ -494,6 +494,31 @@ static void jacobian_product(ImplicitSolver *s, PhysicsWorld *world, float h,
     }
 }
 
+/*
+ * Kinematic nodes (zero inverse mass: rigid bodies seen as moving
+ * obstacles) are not unknowns: their rows are removed from the
+ * residual, the Jacobian and the preconditioner, so Newton never moves
+ * them.
+ */
+static void mask_kinematic(const PhysicsWorld *world, Vec3 *vector)
+{
+    for (int i = 0; i < world->nodeCount; ++i)
+        if (world->inverseMass[i] <= 0.0f)
+            vector[i] = vec3(0.0f, 0.0f, 0.0f);
+}
+
+static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *residual, bool record)
+{
+    residual_full(s, world, h, residual, record);
+    mask_kinematic(world, residual);
+}
+
+static void jacobian_product(ImplicitSolver *s, PhysicsWorld *world, float h, const Vec3 *in, Vec3 *out)
+{
+    jacobian_full(s, world, h, in, out);
+    mask_kinematic(world, out);
+}
+
 /* Inverse 3x3 diagonal blocks of the Jacobian (block Jacobi). */
 static void build_preconditioner(ImplicitSolver *s, PhysicsWorld *world, float h)
 {
@@ -553,7 +578,7 @@ static void build_preconditioner(ImplicitSolver *s, PhysicsWorld *world, float h
     }
 
     for (int i = 0; i < world->nodeCount; ++i)
-        block[i] = mat3_inverse(block[i]);
+        block[i] = world->inverseMass[i] > 0.0f ? mat3_inverse(block[i]) : mat3_zero();
 }
 
 static float dot_all(const Vec3 *a, const Vec3 *b, int count)

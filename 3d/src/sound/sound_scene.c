@@ -20,6 +20,14 @@
 /* Steps after first touch during which the solver's impulse kicks the modes. */
 #define IMPACT_WINDOW_STEPS 3
 
+/*
+ * Fraction of an impact's kinetic energy (centre-of-mass frame) that
+ * becomes structural vibration: a few percent for solid bodies
+ * (measured; same value as the 2D engine). The impulse projection
+ * decides which modes ring; this budget decides how much.
+ */
+#define VIBRATION_ENERGY_FRACTION 0.03
+
 /* Band of the diffuse friction noise, Hz. */
 #define DIFFUSE_MIN_FREQUENCY 500.0
 #define DIFFUSE_MAX_FREQUENCY 5000.0
@@ -78,7 +86,7 @@ static Vec3 body_centre(const PhysicsWorld *world, int body, Vec3 *velocity)
     return vec3_scale(c, 1.0f / mass);
 }
 
-bool sound_scene_init(SoundScene *sound, const PhysicsWorld *world, float sampleRate)
+bool sound_scene_init(SoundScene *sound, PhysicsWorld *world, float sampleRate)
 {
     memset(sound, 0, sizeof(*sound));
 
@@ -98,16 +106,38 @@ bool sound_scene_init(SoundScene *sound, const PhysicsWorld *world, float sample
 
         Vec3 centre = body_centre(world, b, &sound->velocity[b]);
 
+        /* The modes live in the rest frame of world->restOffset. */
         for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
-            sound->restOffset[i] = vec3_sub(world->position[i], centre);
+            sound->restOffset[i] = world->restOffset[i];
 
         sound->rotation[b] = mat3_identity();
         sound->centre[b] = centre;
 
-        if (!modal_analyze(world, b, maxFrequency, modes))
-        {
-            modes->modeCount = 0;
+        /* A private copy of the physics' cached modes (rescaled below). */
+        const BodyModes *shared = physics_world_body_modes(world, b);
+
+        memset(modes, 0, sizeof(*modes));
+
+        if (shared == NULL)
             continue;
+
+        modes->body = b;
+        modes->nodeCount = shared->nodeCount;
+        modes->surfaceArea = shared->surfaceArea;
+
+        for (int m = 0; m < shared->modeCount && shared->frequency[m] <= maxFrequency; ++m)
+        {
+            size_t size = sizeof(float) * 3 * (size_t)shared->nodeCount;
+
+            modes->shape[m] = malloc(size);
+
+            if (modes->shape[m] == NULL)
+                break;
+
+            memcpy(modes->shape[m], shared->shape[m], size);
+            modes->frequency[m] = shared->frequency[m];
+            modes->surfaceNormalRms[m] = shared->surfaceNormalRms[m];
+            modes->modeCount = m + 1;
         }
 
         /*
@@ -148,7 +178,7 @@ void sound_scene_rebind(SoundScene *sound, const PhysicsWorld *world)
         Vec3 centre = body_centre(world, b, &sound->velocity[b]);
 
         for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
-            sound->restOffset[i] = vec3_sub(world->position[i], centre);
+            sound->restOffset[i] = world->restOffset[i];
 
         sound->centre[b] = centre;
         sound->rotation[b] = mat3_identity();
@@ -344,8 +374,18 @@ static void push_bodies(SoundScene *sound, const PhysicsWorld *world, Acoustics 
             double ka = 2.0 * PI * frequency / SPEED_OF_SOUND_AIR * radius;
             double rms = modes->surfaceNormalRms[m];
 
+            /*
+             * Radiation damping: the sound a mode radiates,
+             * P = rho c sigma S <v_n^2>, is energy it loses; amplitude
+             * decay rate rho c sigma S rms^2 / (2 m). Without it, bodies
+             * driving each other through the air form a loop that can
+             * gain energy (light bodies: foam, plank, thin sheet).
+             */
+            double radiationDamping = AIR_DENSITY * SPEED_OF_SOUND_AIR * efficiency * modes->surfaceArea *
+                                      rms * rms / (2.0 * sound->modalMass[b][m]);
+
             out.frequency[m] = (float)frequency;
-            out.decay[m] = (float)(PI * frequency * eta + AIR_DAMPING);
+            out.decay[m] = (float)(PI * frequency * eta + AIR_DAMPING + radiationDamping);
             out.modalMass[m] = sound->modalMass[b][m];
             out.radiation[m] = (float)(AIR_DENSITY * SPEED_OF_SOUND_AIR *
                                        sqrt(efficiency * modes->surfaceArea / (4.0 * PI)) * rms);
@@ -448,9 +488,11 @@ void sound_scene_step(SoundScene *sound, const PhysicsWorld *world, Acoustics *a
         Pair *pair = &pairs[p];
         const PhysicsContact *strongest = &world->contacts[pair->strongest];
 
-        const PhysicsMaterial *ma = physics_material_get(world->bodies[pair->a].material);
-        const PhysicsMaterial *mb = physics_material_get(pair->b >= 0 ? world->bodies[pair->b].material
-                                                                     : world->boundaryMaterial);
+        /* Surface materials where the pair touches (composite bodies). */
+        const PhysicsMaterial *ma = physics_material_get((PhysicsMaterialId)world->nodeMaterial[strongest->node]);
+        const PhysicsMaterial *mb = physics_material_get(pair->b >= 0
+            ? (PhysicsMaterialId)world->triangleMaterial[strongest->triangle]
+            : world->boundaryMaterial);
 
         int ia = pair->a + 1;
         int ib = pair->b + 1;
@@ -545,12 +587,47 @@ void sound_scene_step(SoundScene *sound, const PhysicsWorld *world, Acoustics *a
                 if (body < 0)
                     continue;
 
+                /*
+                 * Energy budget: the kicks of this step carry at most the
+                 * body's share of VIBRATION_ENERGY_FRACTION of the impact
+                 * energy, spread over the impact window. A raw projection
+                 * of the impulse on every mode (sum of phi^2 at one point)
+                 * can exceed the impact's whole kinetic energy.
+                 */
+                {
+                    double massA = world->bodies[pair->a].mass;
+                    double massB = pair->b >= 0 ? world->bodies[pair->b].mass : 0.0;
+                    double reduced = massB > 0.0 ? massA * massB / (massA + massB) : massA;
+                    double share = contact_energy_share(ma, mb);
+                    double bodyShare = side == 0 ? share : 1.0 - share;
+                    double budget = VIBRATION_ENERGY_FRACTION * 0.5 * reduced * speed * speed * bodyShare /
+                                    IMPACT_WINDOW_STEPS;
+                    double energy = 0.0;
+
+                    for (int m = 0; m < sound->modes[body].modeCount && m < SOUND_MAX_MODES; ++m)
+                        energy += 0.5 * sound->modalMass[body][m] * kick->velocityKick[m] * kick->velocityKick[m];
+
+                    if (energy > budget && energy > 0.0)
+                    {
+                        float scale = (float)sqrt(budget / energy);
+
+                        for (int m = 0; m < SOUND_MAX_MODES; ++m)
+                            kick->velocityKick[m] *= scale;
+                    }
+                }
+
                 if (first)
                 {
                     double area = sound->modes[body].surfaceArea;
                     double radiusSquared = area / PI;
                     double efficiency = efficiencyScale * radiusSquared / (1.0 + efficiencyScale * radiusSquared);
-                    double velocityChange = impulse / world->bodies[body].mass;
+                    /*
+                     * The body's own velocity change (its momentum change),
+                     * at most (1 + e) <= 2 times the approach speed: the
+                     * pair's impulse divided by a light body's mass (30 g
+                     * foam under a plank) would give tens of m/s.
+                     */
+                    double velocityChange = fmin(bodyImpulse[body] / world->bodies[body].mass, 2.0 * speed);
 
                     kick->pulseDuration = (float)tau;
                     kick->pulseStrength = (float)(AIR_DENSITY * SPEED_OF_SOUND_AIR * velocityChange *

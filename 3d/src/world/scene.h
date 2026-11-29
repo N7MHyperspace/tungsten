@@ -10,8 +10,9 @@
 #include "world/room.h"
 
 /*
- * The simulated scene: soft bodies in the room. Connects the physics
- * library to rendering and to the user's drag spring.
+ * The simulated scene: the workshop's objects (world/workshop.h) in
+ * the room. Connects the physics library to rendering and to the
+ * user's drag spring.
  */
 
 typedef struct
@@ -36,6 +37,17 @@ typedef struct
 
     /* Energy balance at the last reset (the books should stay there). */
     double initialBalance;
+
+    /*
+     * Initial state, restored by scene_reset() (rebuilding would redo
+     * the meshing and the modal analysis, about a second).
+     */
+    int savedNodes;
+    Vec3 *savedPosition;
+    Vec3 *savedVelocity;
+    double *savedTemperature;
+    PhysicsRigidState savedRigid[PHYSICS_MAX_BODIES];
+    PhysicsThermal savedThermal;
 
 } Scene;
 

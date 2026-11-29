@@ -101,6 +101,10 @@ typedef struct
 
     SoundContact parameters;
 
+    /* As given by the physics, before the stability clamp (end of step). */
+    float rawStiffness;
+    float rawDamping;
+
     /* Smoothed per sample to avoid steps at the physics rate. */
     float normalForce;
     float slipSpeed;
