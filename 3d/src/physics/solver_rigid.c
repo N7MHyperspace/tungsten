@@ -397,6 +397,8 @@ typedef struct
     Vec3 normalB;           /* contact normal, rest frame of B          */
     float wall;             /* plane: n . x at the wall                 */
 
+    int group;              /* manifold (pair or body-plane) key        */
+    bool representative;    /* one of the manifold's points             */
     float lambda;           /* normal, this substep                     */
     float lambdaSum;        /* over the step                            */
     float normalVelocity;   /* before the substep's position solve      */
@@ -461,10 +463,15 @@ static float generalized_inverse_mass(const PhysicsWorld *world, int body, Vec3 
     return 1.0f / world->bodies[body].mass + vec3_dot(rn, mat3_mul_vec(world_inverse_inertia_of(world, body), rn));
 }
 
+/* Bodies that received a contact or drag correction in the current substep. */
+static bool contacted[PHYSICS_MAX_BODIES];
+
 static void apply_position_impulse(PhysicsWorld *world, int body, Vec3 arm, Vec3 impulse)
 {
     if (body < 0)
         return;
+
+    contacted[body] = true;
 
     PhysicsRigidState *r = &world->rigid[body];
 
@@ -580,149 +587,782 @@ static void gather_contacts(PhysicsWorld *world, int *count)
     }
 }
 
+/*
+ * Contact manifolds: for each rigid pair (or rigid body and wall plane),
+ * keep at most 4 representative contacts: the deepest, the farthest from
+ * it, the one spanning the largest triangle with them, and the one
+ * farthest on the other side (the standard reduction of rigid-body
+ * engines). A flat face landing with ~100 node contacts solved one after
+ * the other overshot (a PTFE sheet rebounded to twice its drop height)
+ * and cost a lot; soft partners keep every contact (they need the
+ * pressure distribution).
+ */
+#define MANIFOLD_POINTS 4
+
+/* Contacts within this distance of the deepest one form the manifold, m. */
+#define MANIFOLD_SLAB 0.003f
+
+static int group_key(const PhysicsWorld *world, const RigidContact *c)
+{
+    const PhysicsContact *pc = &world->contacts[c->index];
+    int other = c->bodyB >= 0 ? c->bodyB : (c->softB ? PHYSICS_MAX_BODIES + 7 : PHYSICS_MAX_BODIES + pc->plane);
+
+    return (c->bodyA + 1) * 64 + other;
+}
+
+static void reduce_manifolds(PhysicsWorld *world, RigidContact *list, int *count)
+{
+    int n = *count;
+    unsigned char *keep = calloc((size_t)(n > 0 ? n : 1), 1);
+    unsigned char *done = calloc((size_t)(n > 0 ? n : 1), 1);
+
+    if (keep == NULL || done == NULL)
+    {
+        free(keep);
+        free(done);
+        return;
+    }
+
+    int *members = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+
+    for (int i = 0; i < n; ++i)
+    {
+        if (done[i])
+            continue;
+
+        /* Soft partners: keep everything. */
+        if (list[i].softA || list[i].softB)
+        {
+            keep[i] = done[i] = 1;
+            continue;
+        }
+
+        int key = group_key(world, &list[i]);
+        int m = 0;
+
+        for (int j = i; j < n; ++j)
+            if (!done[j] && !list[j].softA && !list[j].softB && group_key(world, &list[j]) == key)
+            {
+                members[m++] = j;
+                done[j] = 1;
+            }
+
+        if (m <= MANIFOLD_POINTS)
+        {
+            for (int k = 0; k < m; ++k)
+                keep[members[k]] = 1;
+
+            continue;
+        }
+
+        /* Points and depths at the step start. */
+        Vec3 normal = world->contacts[list[members[0]].index].normal;
+        int deepest = members[0];
+        float deepestGap = 1e30f;
+
+        for (int k = 0; k < m; ++k)
+        {
+            const PhysicsContact *pc = &world->contacts[list[members[k]].index];
+            float gap = physics_contact_gap(world, world->position, pc);
+
+            if (gap < deepestGap)
+            {
+                deepestGap = gap;
+                deepest = members[k];
+            }
+        }
+
+        /*
+         * Representatives come only from the contacts about to touch:
+         * within MANIFOLD_SLAB of the deepest. Speculative contacts reach
+         * far (a falling rod's upper nodes are within reach of the
+         * floor); picking "the farthest point" among those chose nodes
+         * on top of the rod, and its real support went unprotected.
+         */
+        /*
+         * Candidates by their predicted gap at the end of the step (gap -
+         * approach speed x step): within the slab of the deepest
+         * prediction. A corner swinging down is included; side faces of a
+         * body landing flat are not (a raw "closing during the step" test
+         * admitted the battery's end faces and chose a corner 19 mm up).
+         */
+        float step = world->settings.nominalStep;
+        float lowestPrediction = 1e30f;
+
+        for (int k = 0; k < m; ++k)
+        {
+            const PhysicsContact *pc = &world->contacts[list[members[k]].index];
+
+            lowestPrediction = fminf(lowestPrediction, physics_contact_gap(world, world->position, pc) - pc->approachSpeed * step);
+        }
+
+        int candidates = 0;
+
+        for (int k = 0; k < m; ++k)
+        {
+            const PhysicsContact *pc = &world->contacts[list[members[k]].index];
+            float gap = physics_contact_gap(world, world->position, pc);
+
+            if (gap <= deepestGap + MANIFOLD_SLAB || gap - pc->approachSpeed * step <= lowestPrediction + MANIFOLD_SLAB)
+                members[candidates++] = members[k];
+        }
+
+        m = candidates;
+
+        if (m <= MANIFOLD_POINTS)
+        {
+            for (int k = 0; k < m; ++k)
+                keep[members[k]] = 1;
+
+            continue;
+        }
+
+        /*
+         * Seed: the candidate farthest from the candidates' centroid (an
+         * extreme point). With equal depths (a flat face) "the deepest"
+         * is arbitrary and may be interior; the 4 points then need not
+         * surround the centre, and pushing-only impulses twist the body.
+         */
+        Vec3 centroid = vec3(0, 0, 0);
+
+        for (int k = 0; k < m; ++k)
+            centroid = vec3_add(centroid, world->position[world->contacts[list[members[k]].index].node]);
+
+        centroid = vec3_scale(centroid, 1.0f / (float)m);
+
+        float farthest = -1.0f;
+
+        for (int k = 0; k < m; ++k)
+        {
+            float d = vec3_length(vec3_sub(world->position[world->contacts[list[members[k]].index].node], centroid));
+
+            if (d > farthest)
+            {
+                farthest = d;
+                deepest = members[k];
+            }
+        }
+
+        Vec3 p0 = world->position[world->contacts[list[deepest].index].node];
+        int far1 = deepest;
+        float best = -1.0f;
+
+        for (int k = 0; k < m; ++k)
+        {
+            Vec3 p = world->position[world->contacts[list[members[k]].index].node];
+            float d = vec3_length(vec3_sub(p, p0));
+
+            if (d > best) { best = d; far1 = members[k]; }
+        }
+
+        Vec3 p1 = world->position[world->contacts[list[far1].index].node];
+        int far2 = deepest;
+        float side2 = 0.0f;
+
+        best = -1.0f;
+
+        for (int k = 0; k < m; ++k)
+        {
+            Vec3 p = world->position[world->contacts[list[members[k]].index].node];
+            float area = vec3_dot(vec3_cross(vec3_sub(p1, p0), vec3_sub(p, p0)), normal);
+
+            if (fabsf(area) > best) { best = fabsf(area); far2 = members[k]; side2 = area; }
+        }
+
+        /*
+         * A line of contacts (a rod lying on the floor): only the two end
+         * points. Four collinear points make the block solve singular;
+         * its normal forces then come out lopsided and so does friction
+         * (a rod pushed along its axis turned 112 degrees).
+         */
+        float length = vec3_length(vec3_sub(p1, p0));
+
+        if (best < 1.0e-3f * length * length)
+        {
+            keep[deepest] = keep[far1] = 1;
+            continue;
+        }
+
+        int far3 = deepest;
+
+        best = -1.0f;
+
+        for (int k = 0; k < m; ++k)
+        {
+            Vec3 p = world->position[world->contacts[list[members[k]].index].node];
+            float area = vec3_dot(vec3_cross(vec3_sub(p1, p0), vec3_sub(p, p0)), normal);
+
+            /* On the other side of p0-p1 than far2. */
+            if (area * side2 < 0.0f && fabsf(area) > best) { best = fabsf(area); far3 = members[k]; }
+        }
+
+        keep[deepest] = keep[far1] = keep[far2] = keep[far3] = 1;
+    }
+
+    /*
+     * Every contact stays watched; only the representatives are solved
+     * while they merely approach. A watched contact that actually
+     * penetrates joins its manifold's solve (a corner swinging down
+     * during the step was otherwise left unprotected and sank cm deep).
+     */
+    int kept = 0;
+
+    for (int i = 0; i < n; ++i)
+    {
+        list[kept] = list[i];
+        list[kept].group = group_key(world, &list[i]);
+        list[kept].representative = keep[i] != 0;
+        kept++;
+    }
+
+    /* Members of a manifold next to each other (insertion sort: few contacts). */
+    for (int i = 1; i < kept; ++i)
+    {
+        RigidContact key = list[i];
+        int j = i - 1;
+
+        while (j >= 0 && list[j].group > key.group)
+        {
+            list[j + 1] = list[j];
+            --j;
+        }
+
+        list[j + 1] = key;
+    }
+
+    *count = kept;
+
+    free(keep);
+    free(done);
+    free(members);
+}
+
+/*
+ * Block solve of a manifold's normal impulses: K lambda = target, with
+ * K_ij the normal velocity change at contact i per unit impulse along
+ * contact j (both bodies, rotation included). Contacts that would need
+ * to pull (lambda < 0) are dropped and the rest solved again. At most
+ * MANIFOLD_POINTS contacts, so this is a tiny dense system.
+ */
+static float coupling_term(const PhysicsWorld *world, int body, Vec3 armI, Vec3 normalI, Vec3 armJ, Vec3 normalJ)
+{
+    if (body < 0)
+        return 0.0f;
+
+    Vec3 spin = mat3_mul_vec(world_inverse_inertia_of(world, body), vec3_cross(armJ, normalJ));
+
+    return vec3_dot(normalI, normalJ) / world->bodies[body].mass + vec3_dot(normalI, vec3_cross(spin, armI));
+}
+
+static bool solve_small(int n, float k[MANIFOLD_POINTS][MANIFOLD_POINTS], const float *rhs, float *out)
+{
+    float a[MANIFOLD_POINTS][MANIFOLD_POINTS + 1];
+
+    for (int i = 0; i < n; ++i)
+    {
+        for (int j = 0; j < n; ++j)
+            a[i][j] = k[i][j];
+
+        a[i][n] = rhs[i];
+    }
+
+    for (int c = 0; c < n; ++c)
+    {
+        int pivot = c;
+
+        for (int r = c + 1; r < n; ++r)
+            if (fabsf(a[r][c]) > fabsf(a[pivot][c]))
+                pivot = r;
+
+        if (fabsf(a[pivot][c]) < 1.0e-12f)
+            return false;
+
+        for (int j = 0; j <= n; ++j)
+        {
+            float t = a[c][j];
+            a[c][j] = a[pivot][j];
+            a[pivot][j] = t;
+        }
+
+        for (int r = 0; r < n; ++r)
+        {
+            if (r == c)
+                continue;
+
+            float f = a[r][c] / a[c][c];
+
+            for (int j = c; j <= n; ++j)
+                a[r][j] -= f * a[c][j];
+        }
+    }
+
+    for (int i = 0; i < n; ++i)
+        out[i] = a[i][n] / a[i][i];
+
+    return true;
+}
+
+/*
+ * Normal impulses of the members `idx` (n <= MANIFOLD_POINTS) reaching
+ * `target` (normal displacement or velocity change per contact).
+ * `diagonal` adds compliance. Returns false if the block cannot be
+ * solved (the caller falls back to one contact at a time).
+ */
+static bool block_normals(const PhysicsWorld *world, const RigidContact *list, const int *idx, int n, const Vec3 *armA,
+                          const Vec3 *armB, const Vec3 *normal, const float *target, const float *diagonal, float *lambda,
+                          bool pushingOnly)
+{
+    bool active[MANIFOLD_POINTS];
+
+    for (int i = 0; i < n; ++i)
+        active[i] = true;
+
+    for (int attempt = 0; attempt < MANIFOLD_POINTS; ++attempt)
+    {
+        int map[MANIFOLD_POINTS], m = 0;
+
+        for (int i = 0; i < n; ++i)
+            if (active[i])
+                map[m++] = i;
+
+        if (m == 0)
+            break;
+
+        float k[MANIFOLD_POINTS][MANIFOLD_POINTS], rhs[MANIFOLD_POINTS], out[MANIFOLD_POINTS];
+
+        for (int a = 0; a < m; ++a)
+        {
+            const RigidContact *ci = &list[idx[map[a]]];
+
+            for (int b = 0; b < m; ++b)
+            {
+                int i = map[a], j = map[b];
+
+                k[a][b] = coupling_term(world, ci->bodyA, armA[i], normal[i], armA[j], normal[j]) +
+                          coupling_term(world, ci->bodyB, armB[i], normal[i], armB[j], normal[j]);
+            }
+
+            k[a][a] += diagonal[map[a]];
+            rhs[a] = target[map[a]];
+        }
+
+        /*
+         * Regularization: collinear contacts (a rod lying on a line of
+         * nodes) make K nearly singular, and its exact solution then has
+         * huge opposite impulses. A small diagonal term (1e-3 of the mean
+         * diagonal) keeps it well-posed at a negligible cost in accuracy.
+         */
+        float trace = 0.0f;
+
+        for (int a = 0; a < m; ++a)
+            trace += k[a][a];
+
+        for (int a = 0; a < m; ++a)
+            k[a][a] += 1.0e-3f * trace / (float)m;
+
+        if (!solve_small(m, k, rhs, out))
+            return false;
+
+        /*
+         * Positions: contacts only push. Velocities: the pass may pull
+         * back the separating velocity a depenetration created (as in
+         * XPBD's velocity update); dropping those contacts kept it as
+         * energy.
+         */
+        if (!pushingOnly)
+        {
+            for (int i = 0; i < n; ++i)
+                lambda[i] = 0.0f;
+
+            for (int a = 0; a < m; ++a)
+                lambda[map[a]] = out[a];
+
+            return true;
+        }
+
+        bool negative = false;
+
+        for (int i = 0; i < n; ++i)
+            lambda[i] = 0.0f;
+
+        for (int a = 0; a < m; ++a)
+        {
+            lambda[map[a]] = out[a];
+
+            if (out[a] < 0.0f)
+            {
+                active[map[a]] = false;
+                negative = true;
+            }
+        }
+
+        if (!negative)
+            return true;
+    }
+
+    for (int i = 0; i < n; ++i)
+        lambda[i] = fmaxf(lambda[i], 0.0f);
+
+    return true;
+}
+
+/*
+ * Contacts of one manifold are solved together (Jacobi within the
+ * group): each computes its correction from the same state and applies
+ * 1/n of it. Solved one after the other, the first contact of a flat
+ * landing tilted the body before the others acted (a copper bar landing
+ * flat spun at 60 rad/s). Groups are solved one after the other.
+ */
 static void solve_positions(PhysicsWorld *world, RigidContact *list, int count, const Vec3 *startA,
                             const Vec3 *startB, float h)
 {
-    for (int k = 0; k < count; ++k)
+    for (int first = 0; first < count;)
     {
-        RigidContact *c = &list[k];
-        PhysicsContact *pc = &world->contacts[c->index];
-        Vec3 armA, armB, normal;
-        Vec3 pa = point_a(world, c, &armA);
-        Vec3 pb = point_b(world, c, pa, &armB, &normal);
+        int last = first;
 
-        float gap = vec3_dot(vec3_sub(pa, pb), normal);
+        while (last < count && list[last].group == list[first].group)
+            ++last;
 
-        c->lambda = 0.0f;
+        /* 1. Corrections from the same state. */
+        int penetrating = 0;
 
-        if (gap >= 0.0f)
+        for (int k = first; k < last; ++k)
+        {
+            RigidContact *c = &list[k];
+            Vec3 armA, armB, normal;
+            Vec3 pa = point_a(world, c, &armA);
+            Vec3 pb = point_b(world, c, pa, &armB, &normal);
+            float gap = vec3_dot(vec3_sub(pa, pb), normal);
+
+            c->lambda = 0.0f;
+
+            if (gap >= 0.0f)
+                continue;
+
+            /*
+             * Watched (non-representative) contacts act only when through
+             * the whole contact margin, i.e. touching the real surface
+             * (a flat face crosses up to v h = 2.4 mm of the margin per
+             * substep; joining earlier pulled every node of a landing
+             * face into the solve and spoiled the bounce).
+             */
+            if (!c->representative && gap > -world->settings.contactThickness)
+                continue;
+
+            float w = generalized_inverse_mass(world, c->bodyA, armA, normal) +
+                      generalized_inverse_mass(world, c->bodyB, armB, normal);
+
+            if (w <= 0.0f)
+                continue;
+
+            /*
+             * Overlap beyond the contact margin is pushed out at most at
+             * RIGID_MAX_DEPENETRATION (a deep overlap found late would
+             * otherwise turn into a violent velocity).
+             */
+            float depth = fminf(-gap, RIGID_MAX_DEPENETRATION * h + world->settings.contactThickness);
+
+            /* XPBD compliance (soft partners): alpha~ = alpha / h^2. */
+            c->lambda = depth / (w + c->compliance / (h * h));
+            penetrating++;
+        }
+
+        if (penetrating == 0)
+        {
+            first = last;
             continue;
-
-        float w = generalized_inverse_mass(world, c->bodyA, armA, normal) +
-                  generalized_inverse_mass(world, c->bodyB, armB, normal);
-
-        if (w <= 0.0f)
-            continue;
+        }
 
         /*
-         * Overlap beyond the contact margin is pushed out at most at
-         * RIGID_MAX_DEPENETRATION (a deep overlap found late, through
-         * a thin wall or a fast rotation, would otherwise turn into a
-         * violent velocity); touching contacts are corrected fully.
+         * Rigid manifolds: exact block solve of the normal corrections
+         * (all contacts reach their target together: a flat landing
+         * stays flat). Soft partners (many contacts): 1/n of each.
          */
-        float depth = -gap;
-        float limit = RIGID_MAX_DEPENETRATION * h + world->settings.contactThickness;
+        bool blockSolved = false;
 
-        if (depth > limit)
-            depth = limit;
+        if (penetrating <= MANIFOLD_POINTS && !list[first].softA && !list[first].softB)
+        {
+            int idx[MANIFOLD_POINTS], n = 0;
+            Vec3 armsA[MANIFOLD_POINTS], armsB[MANIFOLD_POINTS], normals[MANIFOLD_POINTS];
+            float target[MANIFOLD_POINTS], diagonal[MANIFOLD_POINTS], lambda[MANIFOLD_POINTS];
 
-        /* XPBD compliance (soft partners): alpha~ = alpha / h^2. */
-        float lambda = depth / (w + c->compliance / (h * h));
+            for (int k = first; k < last; ++k)
+            {
+                if (list[k].lambda <= 0.0f)
+                    continue;
 
-        apply_position_impulse(world, c->bodyA, armA, vec3_scale(normal, lambda));
-        apply_position_impulse(world, c->bodyB, armB, vec3_scale(normal, -lambda));
+                Vec3 pa = point_a(world, &list[k], &armsA[n]);
+                Vec3 pb = point_b(world, &list[k], pa, &armsB[n], &normals[n]);
+                float gap = vec3_dot(vec3_sub(pa, pb), normals[n]);
 
-        c->lambda = lambda;
-        c->touched = true;
+                target[n] = fminf(-gap, RIGID_MAX_DEPENETRATION * h + world->settings.contactThickness);
+                diagonal[n] = list[k].compliance / (h * h);
+                idx[n++] = k;
+            }
 
-        /* Static friction: undo the tangential motion of the contact points while it holds. */
-        if (!world->settings.friction)
-            continue;
+            if (block_normals(world, list, idx, n, armsA, armsB, normals, target, diagonal, lambda, true))
+            {
+                for (int i = 0; i < n; ++i)
+                    list[idx[i]].lambda = lambda[i];
 
-        pa = point_a(world, c, &armA);
-        pb = point_b(world, c, pa, &armB, &normal);
+                penetrating = 1;   /* the block's lambdas are applied in full below */
+                blockSolved = true;
+            }
+        }
 
-        Vec3 motion = vec3_sub(vec3_sub(pa, startA[k]), vec3_sub(pb, startB[k]));
-        Vec3 tangential = vec3_sub(motion, vec3_scale(normal, vec3_dot(motion, normal)));
-        float slide = vec3_length(tangential);
+        (void)blockSolved;
 
-        if (slide <= 1.0e-9f || slide > pc->staticFriction * lambda * w)
-            continue;
+        /* 2. Apply each correction (1/n when not block-solved), then static friction. */
+        for (int k = first; k < last; ++k)
+        {
+            RigidContact *c = &list[k];
 
-        Vec3 direction = vec3_scale(tangential, 1.0f / slide);
-        float wt = generalized_inverse_mass(world, c->bodyA, armA, direction) +
-                   generalized_inverse_mass(world, c->bodyB, armB, direction);
+            if (c->lambda <= 0.0f)
+                continue;
 
-        if (wt <= 0.0f)
-            continue;
+            PhysicsContact *pc = &world->contacts[c->index];
+            Vec3 armA, armB, normal;
+            Vec3 pa = point_a(world, c, &armA);
 
-        float lambdaT = slide / wt;
+            point_b(world, c, pa, &armB, &normal);
 
-        apply_position_impulse(world, c->bodyA, armA, vec3_scale(direction, -lambdaT));
-        apply_position_impulse(world, c->bodyB, armB, vec3_scale(direction, lambdaT));
+            float lambda = c->lambda / (float)penetrating;
+
+            apply_position_impulse(world, c->bodyA, armA, vec3_scale(normal, lambda));
+            apply_position_impulse(world, c->bodyB, armB, vec3_scale(normal, -lambda));
+
+            c->lambda = lambda;
+            c->touched = true;
+
+            /* Static friction: undo the tangential motion of the contact points while it holds. */
+            if (!world->settings.friction)
+                continue;
+
+            float w = generalized_inverse_mass(world, c->bodyA, armA, normal) +
+                      generalized_inverse_mass(world, c->bodyB, armB, normal);
+            Vec3 pb;
+
+            pa = point_a(world, c, &armA);
+            pb = point_b(world, c, pa, &armB, &normal);
+
+            Vec3 motion = vec3_sub(vec3_sub(pa, startA[k]), vec3_sub(pb, startB[k]));
+            Vec3 tangential = vec3_sub(motion, vec3_scale(normal, vec3_dot(motion, normal)));
+            float slide = vec3_length(tangential);
+
+            if (slide <= 1.0e-9f || slide > pc->staticFriction * lambda * w)
+                continue;
+
+            Vec3 direction = vec3_scale(tangential, 1.0f / slide);
+            float wt = generalized_inverse_mass(world, c->bodyA, armA, direction) +
+                       generalized_inverse_mass(world, c->bodyB, armB, direction);
+
+            if (wt <= 0.0f)
+                continue;
+
+            float lambdaT = slide / wt;
+
+            apply_position_impulse(world, c->bodyA, armA, vec3_scale(direction, -lambdaT));
+            apply_position_impulse(world, c->bodyB, armB, vec3_scale(direction, lambdaT));
+        }
+
+        first = last;
     }
 }
 
+/*
+ * Velocity pass, per manifold, all contacts from the same state:
+ *   - dynamic friction: each contact removes at most its 1/n share of
+ *     the slip and at most mu_k times its own normal impulse (Coulomb);
+ *   - restitution: the normal velocity changes reaching every target
+ *     together, by the block solve for rigid manifolds (1/n each for
+ *     soft partners).
+ */
 static void solve_velocities(PhysicsWorld *world, RigidContact *list, int count, float h)
 {
     float gravity = vec3_length(world->gravity);
 
-    for (int k = 0; k < count; ++k)
+    for (int first = 0; first < count;)
     {
-        RigidContact *c = &list[k];
-        PhysicsContact *pc = &world->contacts[c->index];
+        int last = first, n = 0;
 
-        if (c->lambda <= 0.0f)
+        while (last < count && list[last].group == list[first].group)
+            n += list[last++].lambda > 0.0f;
+
+        if (n == 0)
+        {
+            first = last;
             continue;
+        }
 
-        Vec3 armA, armB, normal;
+        int idx[64];
+        Vec3 armsA[64], armsB[64], normals[64], friction[64];
+        float target[64], diagonal[64], lambda[64];
+        int m = 0;
+
+        for (int k = first; k < last && m < 64; ++k)
+        {
+            RigidContact *c = &list[k];
+            PhysicsContact *pc = &world->contacts[c->index];
+
+            if (c->lambda <= 0.0f)
+                continue;
+
+            Vec3 pa = point_a(world, c, &armsA[m]);
+
+            point_b(world, c, pa, &armsB[m], &normals[m]);
+
+            Vec3 relative = vec3_sub(point_velocity(world, c->bodyA, armsA[m]), point_velocity(world, c->bodyB, armsB[m]));
+            float vn = vec3_dot(relative, normals[m]);
+            Vec3 vt = vec3_sub(relative, vec3_scale(normals[m], vn));
+            float slip = vec3_length(vt);
+
+            friction[m] = vec3(0, 0, 0);
+
+            if (world->settings.friction && slip > 1.0e-9f)
+            {
+                Vec3 tangent = vec3_scale(vt, 1.0f / slip);
+                float wt = generalized_inverse_mass(world, c->bodyA, armsA[m], tangent) +
+                           generalized_inverse_mass(world, c->bodyB, armsB[m], tangent);
+
+                if (wt > 0.0f)
+                {
+                    float reduction = fminf(pc->kineticFriction * (c->lambda / h) * wt, slip / (float)n);
+
+                    friction[m] = vec3_scale(tangent, -reduction / wt);
+                    c->frictionWork += pc->kineticFriction * (c->lambda / h) * reduction * h;
+                }
+            }
+
+            c->slipSum += slip;
+
+            /* Restitution (none for slow, resting contacts: |vn| < 2 g h; soft partners bounce by their compliance). */
+            float restitution = world->settings.restitution ? pc->restitution : 0.0f;
+
+            if (fabsf(c->normalVelocity) <= 2.0f * gravity * h || c->softA || c->softB)
+                restitution = 0.0f;
+
+            target[m] = fmaxf(-restitution * c->normalVelocity, 0.0f) - vn;
+            diagonal[m] = 0.0f;
+            idx[m++] = k;
+        }
+
+        bool rigid = !list[first].softA && !list[first].softB && m <= MANIFOLD_POINTS;
+
+        if (!(rigid && block_normals(world, list, idx, m, armsA, armsB, normals, target, diagonal, lambda, false)))
+            for (int i = 0; i < m; ++i)
+            {
+                const RigidContact *c = &list[idx[i]];
+                float w = generalized_inverse_mass(world, c->bodyA, armsA[i], normals[i]) +
+                          generalized_inverse_mass(world, c->bodyB, armsB[i], normals[i]);
+
+                lambda[i] = w > 0.0f ? target[i] / (w * (float)m) : 0.0f;
+            }
+
+        for (int i = 0; i < m; ++i)
+        {
+            const RigidContact *c = &list[idx[i]];
+            Vec3 impulse = vec3_add(vec3_scale(normals[i], lambda[i]), friction[i]);
+
+            apply_velocity_impulse(world, c->bodyA, armsA[i], impulse);
+            apply_velocity_impulse(world, c->bodyB, armsB[i], vec3_neg(impulse));
+        }
+
+        first = last;
+    }
+}
+
+/*
+ * Rolling resistance: hysteresis in the deforming contact region acts as
+ * a torque C_rr N R against rolling (rotation about axes in the contact
+ * plane). C_rr ~ 0.1 x the loss factor of the lossier material (rubber
+ * 0.015, as measured for rubber on concrete, 0.01-0.03; steel 1e-4).
+ * Without it a rubber puck rolled on its edge for 9 s and longer.
+ */
+#define ROLLING_PER_LOSS 0.1f
+
+static void solve_rolling(PhysicsWorld *world, RigidContact *list, int count, float h)
+{
+    for (int first = 0; first < count;)
+    {
+        int last = first;
+        float impulse = 0.0f;
+        float lever = 0.0f;
+        int active = 0;
+
+        while (last < count && list[last].group == list[first].group)
+        {
+            if (list[last].lambda > 0.0f)
+            {
+                Vec3 armA;
+
+                point_a(world, &list[last], &armA);
+                impulse += list[last].lambda / h;     /* N h: normal impulse over the substep */
+                lever += vec3_length(armA);
+                active++;
+            }
+
+            ++last;
+        }
+
+        const RigidContact *c = &list[first];
+
+        if (active == 0 || c->softA || c->softB || c->bodyA < 0)
+        {
+            first = last;
+            continue;
+        }
+
+        const PhysicsContact *pc = &world->contacts[c->index];
+        const PhysicsMaterial *ma = physics_material_get((PhysicsMaterialId)world->nodeMaterial[pc->node]);
+        const PhysicsMaterial *mb = physics_material_get(pc->kind == PHYSICS_CONTACT_TRIANGLE
+            ? (PhysicsMaterialId)world->triangleMaterial[pc->triangle] : world->boundaryMaterial);
+        float coefficient = ROLLING_PER_LOSS * fmaxf(ma->lossFactor, mb->lossFactor);
+
+        Vec3 normal;
+        Vec3 armA, armB;
         Vec3 pa = point_a(world, c, &armA);
 
         point_b(world, c, pa, &armB, &normal);
 
-        Vec3 relative = vec3_sub(point_velocity(world, c->bodyA, armA), point_velocity(world, c->bodyB, armB));
-        float vn = vec3_dot(relative, normal);
-        Vec3 vt = vec3_sub(relative, vec3_scale(normal, vn));
-        float slip = vec3_length(vt);
+        Vec3 relative = world->rigid[c->bodyA].angularVelocity;
 
-        Vec3 change = vec3(0, 0, 0);
+        if (c->bodyB >= 0)
+            relative = vec3_sub(relative, world->rigid[c->bodyB].angularVelocity);
 
-        /*
-         * Dynamic friction: the tangential impulse is at most mu_k times
-         * the normal one (lambda / h over the substep), i.e. a change of
-         * slip speed of at most mu_k (lambda / h) w_t.
-         */
-        if (world->settings.friction && slip > 1.0e-9f)
+        Vec3 rolling = vec3_sub(relative, vec3_scale(normal, vec3_dot(relative, normal)));
+        float rate = vec3_length(rolling);
+
+        if (rate < 1.0e-6f)
         {
-            Vec3 tangent = vec3_scale(vt, 1.0f / slip);
-            float wt = generalized_inverse_mass(world, c->bodyA, armA, tangent) +
-                       generalized_inverse_mass(world, c->bodyB, armB, tangent);
-            float limit = pc->kineticFriction * (c->lambda / h) * wt;
-            float reduction = fminf(limit, slip);
-
-            change = vec3_scale(vt, -reduction / slip);
-            c->frictionWork += pc->kineticFriction * (c->lambda / h) * slip * h * (reduction / slip);
+            first = last;
+            continue;
         }
 
-        c->slipSum += slip;
+        Vec3 axis = vec3_scale(rolling, 1.0f / rate);
 
-        /* Restitution (none for slow, resting contacts: |vn| < 2 g h). */
-        float restitution = world->settings.restitution ? pc->restitution : 0.0f;
+        /* Angular impulse C_rr N R h, at most what stops the rolling. */
+        float angular = coefficient * impulse * (lever / (float)active);
+        float effective = vec3_dot(axis, mat3_mul_vec(world_inverse_inertia_of(world, c->bodyA), axis));
 
-        /* Soft partners bounce through their own elasticity (the compliance). */
-        if (fabsf(c->normalVelocity) <= 2.0f * gravity * h || c->softA || c->softB)
-            restitution = 0.0f;
+        if (c->bodyB >= 0)
+            effective += vec3_dot(axis, mat3_mul_vec(world_inverse_inertia_of(world, c->bodyB), axis));
 
-        float target = fmaxf(-restitution * c->normalVelocity, 0.0f);
+        angular = fminf(angular, rate / fmaxf(effective, 1.0e-12f));
 
-        change = vec3_madd(change, normal, target - vn);
+        PhysicsRigidState *ra = &world->rigid[c->bodyA];
 
-        float magnitude = vec3_length(change);
+        ra->angularVelocity = vec3_sub(ra->angularVelocity,
+                                       mat3_mul_vec(world_inverse_inertia_of(world, c->bodyA), vec3_scale(axis, angular)));
 
-        if (magnitude <= 1.0e-9f)
-            continue;
+        if (c->bodyB >= 0)
+        {
+            PhysicsRigidState *rb = &world->rigid[c->bodyB];
 
-        Vec3 direction = vec3_scale(change, 1.0f / magnitude);
-        float w = generalized_inverse_mass(world, c->bodyA, armA, direction) +
-                  generalized_inverse_mass(world, c->bodyB, armB, direction);
+            rb->angularVelocity = vec3_add(rb->angularVelocity,
+                                           mat3_mul_vec(world_inverse_inertia_of(world, c->bodyB), vec3_scale(axis, angular)));
+        }
 
-        if (w <= 0.0f)
-            continue;
-
-        Vec3 impulse = vec3_scale(change, 1.0f / w);
-
-        apply_velocity_impulse(world, c->bodyA, armA, impulse);
-        apply_velocity_impulse(world, c->bodyB, armB, vec3_neg(impulse));
+        first = last;
     }
 }
 
@@ -781,6 +1421,7 @@ void physics_rigid_step(PhysicsWorld *world, float dt)
     int count = 0;
 
     gather_contacts(world, &count);
+    reduce_manifolds(world, contacts, &count);
 
     for (int i = 0; i < world->contactCount; ++i)
         if (physics_contact_rigid_owned(world, &world->contacts[i]))
@@ -795,6 +1436,7 @@ void physics_rigid_step(PhysicsWorld *world, float dt)
     float h = dt / (float)substeps;
 
     Vec3 previousCentre[PHYSICS_MAX_BODIES];
+    Vec3 freeMomentum[PHYSICS_MAX_BODIES];
     Quat previousOrientation[PHYSICS_MAX_BODIES];
 
     Vec3 *startA = malloc(sizeof(Vec3) * (size_t)(count > 0 ? count : 1));
@@ -852,6 +1494,9 @@ void physics_rigid_step(PhysicsWorld *world, float dt)
             Vec3 spin = mat3_mul_vec(mat3_transpose(rotation), r->angularVelocity);
             Vec3 next = spin;
 
+            /* Angular momentum at the substep start (world frame): free bodies keep it exactly. */
+            freeMomentum[body] = mat3_mul_vec(rotation, mat3_mul_vec(r->inertia, spin));
+
             for (int iteration = 0; iteration < 6; ++iteration)
             {
                 Vec3 mid = vec3_scale(vec3_add(spin, next), 0.5f);
@@ -862,8 +1507,27 @@ void physics_rigid_step(PhysicsWorld *world, float dt)
 
             r->angularVelocity = mat3_mul_vec(rotation, next);
 
+            contacted[body] = false;
+
             r->centre = vec3_madd(r->centre, r->velocity, h);
-            r->orientation = quat_rotate_exact(r->orientation, vec3_scale(r->angularVelocity, h));
+
+            /*
+             * Rotation by the midpoint spin (second order): with L fixed,
+             * omega(q) = I_w(q)^-1 L; a few fixed-point iterations of
+             * q1 = exp(h (omega0 + omega1) / 2) q0. A first-order rotation
+             * made the energy wobble; the energy guard removed every
+             * upward wobble and ratcheted a spinning rod down by 4%/s.
+             */
+            Quat start = r->orientation;
+            Vec3 omega0 = mat3_mul_vec(compute_inverse_inertia(r), freeMomentum[body]);
+            Vec3 omega1 = omega0;
+
+            for (int iteration = 0; iteration < 3; ++iteration)
+            {
+                r->orientation = quat_rotate_exact(start, vec3_scale(vec3_add(omega0, omega1), 0.5f * h));
+                omega1 = mat3_mul_vec(compute_inverse_inertia(r), freeMomentum[body]);
+            }
+
             refresh_inertia(world, body);
         }
 
@@ -879,13 +1543,30 @@ void physics_rigid_step(PhysicsWorld *world, float dt)
 
             r->velocity = vec3_scale(vec3_sub(r->centre, previousCentre[body]), 1.0f / h);
 
+            /*
+             * Free this substep (no contact or drag acted): omega from the
+             * conserved angular momentum and the new orientation. Taking
+             * it from the orientation change (the substep's mean rotation)
+             * drifted L at high spin (a hit rod at 30 rad/s: 33%/s).
+             * Contacts need the position-derived velocity (XPBD).
+             */
+            if (!contacted[body])
+            {
+                r->angularVelocity = mat3_mul_vec(world_inverse_inertia_of(world, body), freeMomentum[body]);
+                continue;
+            }
+
             Quat d = quat_mul(r->orientation, quat_conjugate(previousOrientation[body]));
 
             r->angularVelocity = vec3_scale(quat_log(d), 1.0f / h);
         }
 
         solve_velocities(world, contacts, count, h);
+
+        if (world->settings.friction)
+            solve_rolling(world, contacts, count, h);
         solve_drag(world, h, true);
+
 
         for (int k = 0; k < count; ++k)
             contacts[k].lambdaSum += contacts[k].lambda;

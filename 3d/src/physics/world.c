@@ -874,16 +874,53 @@ static double body_energy(const PhysicsWorld *world, int b)
  */
 static void guard_weights(const PhysicsWorld *world, const double *before, double *weight)
 {
+    /*
+     * Only bodies that touched something can have had energy created
+     * (contacts and solvers create it; free flight does not). A falling
+     * body's own integration error (a few mJ per step at speed) made
+     * the guard take energy from its spin.
+     */
+    bool touched[PHYSICS_MAX_BODIES] = {false};
+
+    for (int i = 0; i < world->contactCount; ++i)
+    {
+        const PhysicsContact *c = &world->contacts[i];
+
+        if (!c->active)
+            continue;
+
+        touched[world->nodeBody[c->node]] = true;
+
+        if (c->kind == PHYSICS_CONTACT_TRIANGLE)
+            touched[world->triangleBody[c->triangle]] = true;
+    }
+
+    if (world->drag.active)
+        touched[world->drag.body] = true;
+
     double total = 0.0;
 
     for (int b = 0; b < world->bodyCount; ++b)
     {
-        weight[b] = fmax(body_energy(world, b) - before[b], 0.0);
+        weight[b] = touched[b] ? fmax(body_energy(world, b) - before[b], 0.0) : 0.0;
         total += weight[b];
     }
 
     for (int b = 0; b < world->bodyCount; ++b)
-        weight[b] = total > 0.0 ? weight[b] / total : 1.0 / world->bodyCount;
+        weight[b] = total > 0.0 ? weight[b] / total : 0.0;
+}
+
+static bool touches_wall(const PhysicsWorld *world, int body)
+{
+    for (int i = 0; i < world->contactCount; ++i)
+    {
+        const PhysicsContact *c = &world->contacts[i];
+
+        if (c->active && c->kind == PHYSICS_CONTACT_PLANE && world->nodeBody[c->node] == body)
+            return true;
+    }
+
+    return false;
 }
 
 static void guard_energy(PhysicsWorld *world, double startEnergy, const double *bodyBefore)
@@ -955,6 +992,28 @@ static void guard_energy(PhysicsWorld *world, double startEnergy, const double *
 
         for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
             world->velocity[i] = vec3_add(centre[b], vec3_scale(vec3_sub(world->velocity[i], centre[b]), scale));
+
+        /*
+         * A body touching the room's walls does not conserve momentum
+         * (the walls push it): what its relative motion could not give
+         * back is taken from its whole motion. Otherwise a corner landing
+         * that created energy kept it as a bounce.
+         */
+        double remaining = excess * weight[b] - take;
+
+        if (remaining > 0.0 && touches_wall(world, b))
+        {
+            double total = 0.0;
+
+            for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+                total += 0.5 * world->mass[i] * vec3_dot(world->velocity[i], world->velocity[i]);
+
+            double removed = fmin(remaining, total);
+            float whole = total > 0.0 ? (float)sqrt(1.0 - removed / total) : 1.0f;
+
+            for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+                world->velocity[i] = vec3_scale(world->velocity[i], whole);
+        }
     }
 
     /* 2. Positions: steepest descent of the stored energy (mass metric). */

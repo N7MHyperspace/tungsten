@@ -29,6 +29,12 @@
 
 #define DELAY_MASK (ACOUSTICS_DELAY_SIZE - 1)
 
+/* Slip speed above which surface texture is excited at all, m/s. */
+#define SLIDING_TEXTURE_SPEED 0.02f
+
+/* Slip speed at which the texture fluctuation has its nominal amplitude, m/s. */
+#define SLIDING_REFERENCE_SPEED 1.0f
+
 /* ---------------------------------------------------------------- */
 /* Lookup                                                             */
 /* ---------------------------------------------------------------- */
@@ -95,6 +101,9 @@ void acoustics_init(Acoustics *acoustics, float sampleRate)
         1.0f - expf(-1.0f / (DELAY_SMOOTHING_TIME * sampleRate));
     acoustics->parameterSmoothing =
         1.0f - expf(-1.0f / (PARAMETER_SMOOTHING_TIME * sampleRate));
+
+    /* Rest gap of the contact springs: tracks over ~50 ms. */
+    acoustics->restGapTracking = 1.0f - expf(-1.0f / (0.05f * sampleRate));
     acoustics->diffuseHighPass =
         expf(-2.0f * (float)PI * DIFFUSE_HIGH_PASS / sampleRate);
 
@@ -373,6 +382,8 @@ static float point_mobility(const AcousticBody *body, const float *coupling)
     return sum;
 }
 
+static float point_value(const AcousticBody *body, const float *coupling, const float *state);
+
 void acoustics_update_contact(Acoustics *acoustics, const SoundContact *source)
 {
     int bodyA = find_body(acoustics, source->bodyA);
@@ -422,6 +433,16 @@ void acoustics_update_contact(Acoustics *acoustics, const SoundContact *source)
 
     const AcousticBody *a = bodyA >= 0 ? &acoustics->bodies[bodyA] : NULL;
     const AcousticBody *b = bodyB >= 0 ? &acoustics->bodies[bodyB] : NULL;
+
+    /* A new contact starts from the physics' coupling and its current gap. */
+    if (!contact->couplingsReady)
+    {
+        memcpy(contact->normalCouplingA, source->normalCouplingA, sizeof(contact->normalCouplingA));
+        memcpy(contact->normalCouplingB, source->normalCouplingB, sizeof(contact->normalCouplingB));
+        contact->gapOffset = point_value(a, source->normalCouplingA, a ? a->displacement : NULL) -
+                             point_value(b, source->normalCouplingB, b ? b->displacement : NULL);
+        contact->couplingsReady = true;
+    }
 
     float dt = acoustics->timeStep;
 
@@ -576,8 +597,26 @@ void acoustics_end_step(Acoustics *acoustics)
         float shareB = b != NULL ? stability_budget(b, c->parameters.normalCouplingB, dt) / (float)count[c->bodyB] : 4.0f;
         float budget = STABILITY_MARGIN * fminf(shareA, shareB);
 
-        c->parameters.stiffness = fminf(c->rawStiffness, 0.5f * budget / (dt * dt * mobility));
-        c->parameters.damping = fminf(c->rawDamping, 0.5f * budget / (2.0f * dt * mobility));
+        /*
+         * One budget for everything this contact does to these modes:
+         * a third to the normal spring, a third to its damping, a third
+         * to friction (near zero slip, N mu tanh(v / eps) is a damper of
+         * slope N mu / eps on the same modes). Each sized alone, they
+         * added up past the limit and a resting steel rod rang at 140 dB.
+         */
+        c->parameters.stiffness = fminf(c->rawStiffness, budget / (3.0f * dt * dt * mobility));
+        c->parameters.damping = fminf(c->rawDamping, budget / (3.0f * 2.0f * dt * mobility));
+
+        float tangentMobility = point_mobility(a, c->parameters.tangentCouplingA) +
+                                point_mobility(b, c->parameters.tangentCouplingB);
+
+        if (tangentMobility > 0.0f)
+        {
+            float shareFriction = budget / 3.0f;
+
+            c->epsilon = fmaxf(1.0e-4f, c->parameters.normalForce * c->parameters.staticFriction * tangentMobility * dt /
+                                            fmaxf(shareFriction, 1.0e-6f));
+        }
     }
 
     for (int i = 0; i < ACOUSTICS_MAX_BODIES; ++i)
@@ -659,18 +698,28 @@ static void contact_forces(Acoustics *acoustics, AcousticContact *contact)
      * static load is carried by the rigid-body simulation; only the
      * vibration around it is exchanged here.
      */
+    /* Couplings glide to the physics' values (no jumps at the physics rate). */
+    for (int i = 0; i < SOUND_MAX_MODES; ++i)
+    {
+        contact->normalCouplingA[i] += (p->normalCouplingA[i] - contact->normalCouplingA[i]) * smoothing;
+        contact->normalCouplingB[i] += (p->normalCouplingB[i] - contact->normalCouplingB[i]) * smoothing;
+    }
+
     float gap =
-        point_value(a, p->normalCouplingA, a ? a->displacement : NULL) -
-        point_value(b, p->normalCouplingB, b ? b->displacement : NULL);
+        point_value(a, contact->normalCouplingA, a ? a->displacement : NULL) -
+        point_value(b, contact->normalCouplingB, b ? b->displacement : NULL);
 
     float gapRate =
-        point_value(a, p->normalCouplingA, a ? a->velocity : NULL) -
-        point_value(b, p->normalCouplingB, b ? b->velocity : NULL);
+        point_value(a, contact->normalCouplingA, a ? a->velocity : NULL) -
+        point_value(b, contact->normalCouplingB, b ? b->velocity : NULL);
 
-    float normal = p->stiffness * gap + p->damping * gapRate;
+    /* The rest gap follows slowly: the spring carries vibration, not the static load. */
+    contact->gapOffset += (gap - contact->gapOffset) * acoustics->restGapTracking;
 
-    apply_force(a, p->normalCouplingA, -normal);
-    apply_force(b, p->normalCouplingB, normal);
+    float normal = p->stiffness * (gap - contact->gapOffset) + p->damping * gapRate;
+
+    apply_force(a, contact->normalCouplingA, -normal);
+    apply_force(b, contact->normalCouplingB, normal);
 
     /* Friction on the relative tangential velocity. */
     if (contact->normalForce <= 0.0f)
@@ -681,8 +730,22 @@ static void contact_forces(Acoustics *acoustics, AcousticContact *contact)
         point_value(a, p->tangentCouplingA, a ? a->velocity : NULL) -
         point_value(b, p->tangentCouplingB, b ? b->velocity : NULL);
 
-    /* Ploughing over the asperities: delta mu = slope x texture noise. */
-    float texture = p->roughnessSlope * next_noise(contact);
+    /*
+     * Ploughing over the asperities: delta mu = slope x texture noise,
+     * only while sliding (asperities are crossed at the slip speed). At
+     * zero slip, N x noise x tanh(v / eps) became a damper of random
+     * sign on the modes: half the time negative, it pumped a rod that
+     * had just stopped sliding to 140 dB.
+     */
+    float slipSpeed = fabsf(contact->slipSpeed);
+    float sliding = fminf(slipSpeed / SLIDING_TEXTURE_SPEED, 1.0f);
+
+    /*
+     * Asperities are crossed more often and harder at higher speed:
+     * measured roughness noise rises about 20 log10(v) dB. The
+     * fluctuation scales with v / 1 m/s.
+     */
+    float texture = p->roughnessSlope * next_noise(contact) * sliding * (slipSpeed / SLIDING_REFERENCE_SPEED);
 
     float direction = tanhf(relative / contact->epsilon);
 

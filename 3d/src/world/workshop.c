@@ -35,74 +35,105 @@ static Quat around(float x, float y, float z, float degrees)
     return quat_axis_angle(vec3(x, y, z), degrees * 3.14159265f / 180.0f);
 }
 
-bool workshop_populate(PhysicsWorld *world, int body[WORKSHOP_OBJECT_COUNT])
+void workshop_object_shape(WorkshopObject object, Shape *s, Vec3 *color)
+{
+    switch (object)
+    {
+        case WORKSHOP_GEL_PAD:
+            shape_init(s, vec3(0.03f, 0.02f, 0.03f));
+            shape_box(s, vec3(0, 0, 0), vec3(0.30f, 0.04f, 0.30f), quat_identity(), PHYSICS_MATERIAL_SILICONE_GEL);
+            *color = GEL;
+            break;
+
+        case WORKSHOP_STEEL_ROD:   /* along x */
+            shape_init(s, vec3(0.025f, 0.005f, 0.005f));
+            shape_cylinder(s, vec3(0, 0, 0), 0.015f, 0.5f, around(0, 0, 1, 90.0f), PHYSICS_MATERIAL_STEEL);
+            *color = STEEL;
+            break;
+
+        case WORKSHOP_I_BEAM:      /* along z, web vertical */
+            shape_init(s, vec3(46.0f / 7000.0f, 0.08f / 13.0f, 0.03f));
+            shape_i_beam(s, vec3(0, 0, 0), 0.08f, 0.046f, 0.006f, 0.006f, 0.6f, quat_identity(), PHYSICS_MATERIAL_ALUMINUM);
+            *color = ALUMINUM;
+            break;
+
+        case WORKSHOP_COPPER_BAR:
+            shape_init(s, vec3(0.005f, 0.005f, 0.025f));
+            shape_box(s, vec3(0, 0, 0), vec3(0.04f, 0.01f, 0.30f), quat_identity(), PHYSICS_MATERIAL_COPPER);
+            *color = COPPER;
+            break;
+
+        case WORKSHOP_OAK_PLANK:
+            shape_init(s, vec3(0.02f, 0.01f, 0.02f));
+            shape_box(s, vec3(0, 0, 0), vec3(0.40f, 0.02f, 0.10f), quat_identity(), PHYSICS_MATERIAL_WOOD);
+            *color = OAK;
+            break;
+
+        case WORKSHOP_RUBBER_PUCK:
+            shape_init(s, vec3(0.008f, 0.00625f, 0.008f));
+            shape_cylinder(s, vec3(0, 0, 0), 0.038f, 0.025f, quat_identity(), PHYSICS_MATERIAL_RUBBER);
+            *color = RUBBER;
+            break;
+
+        case WORKSHOP_PTFE_SHEET:
+            shape_init(s, vec3(0.02f, 0.003f, 0.02f));
+            shape_box(s, vec3(0, 0, 0), vec3(0.20f, 0.003f, 0.20f), quat_identity(), PHYSICS_MATERIAL_PTFE);
+            *color = PTFE;
+            break;
+
+        case WORKSHOP_BATTERY:
+            /* Polypropylene case (one cell thick) around the effective cell material, lead terminals on top. */
+            shape_init(s, vec3(0.151f / 15.0f, 0.01f, 0.065f / 7.0f));
+            shape_box(s, vec3(0, 0, 0), vec3(0.151f, 0.094f, 0.065f), quat_identity(), PHYSICS_MATERIAL_POLYPROPYLENE);
+            shape_box(s, vec3(0, 0, 0), vec3(0.151f - 2 * 0.151f / 15.0f, 0.074f, 0.065f - 2 * 0.065f / 7.0f),
+                      quat_identity(), PHYSICS_MATERIAL_LEAD_ACID_CELL);
+            shape_box(s, vec3(-0.055f, 0.057f, 0.0f), vec3(0.02f, 0.02f, 0.0186f), quat_identity(), PHYSICS_MATERIAL_LEAD);
+            shape_box(s, vec3(0.055f, 0.057f, 0.0f), vec3(0.02f, 0.02f, 0.0186f), quat_identity(), PHYSICS_MATERIAL_LEAD);
+            *color = CASE;
+            break;
+
+        default:   /* WORKSHOP_FOAM_BLOCK */
+            shape_init(s, vec3(0.025f, 0.025f, 0.025f));
+            shape_box(s, vec3(0, 0, 0), vec3(0.10f, 0.10f, 0.10f), quat_identity(), PHYSICS_MATERIAL_EPS_FOAM);
+            *color = FOAM;
+            break;
+    }
+}
+
+int workshop_add_object(PhysicsWorld *world, WorkshopObject object, Vec3 position, Quat orientation)
 {
     Shape s;
+    Vec3 color;
 
-    /* Gel pad on the floor: the soft body of the scene (FEM). */
-    shape_init(&s, vec3(0.03f, 0.02f, 0.03f));
-    shape_box(&s, vec3(0, 0, 0), vec3(0.30f, 0.04f, 0.30f), quat_identity(), PHYSICS_MATERIAL_SILICONE_GEL);
-    body[WORKSHOP_GEL_PAD] = physics_world_add_shape(world, &s, vec3(0.6f, 0.026f, 0.2f), quat_identity(), GEL,
-                                                     PHYSICS_DYNAMICS_AUTO);
+    workshop_object_shape(object, &s, &color);
 
-    /* Steel rod falling onto the gel pad, lying along x. */
-    shape_init(&s, vec3(0.005f, 0.025f, 0.005f));
-    shape_cylinder(&s, vec3(0, 0, 0), 0.015f, 0.5f, quat_identity(), PHYSICS_MATERIAL_STEEL);
-    body[WORKSHOP_STEEL_ROD] = physics_world_add_shape(world, &s, vec3(0.6f, 0.45f, 0.2f), around(0, 0, 1, 90.0f),
-                                                       STEEL, PHYSICS_DYNAMICS_AUTO);
+    return physics_world_add_shape(world, &s, position, orientation, color, PHYSICS_DYNAMICS_AUTO);
+}
 
-    /* Aluminium I-beam lying on the floor, web vertical. */
-    shape_init(&s, vec3(46.0f / 7000.0f, 0.08f / 13.0f, 0.03f));
-    shape_i_beam(&s, vec3(0, 0, 0), 0.08f, 0.046f, 0.006f, 0.006f, 0.6f, quat_identity(), PHYSICS_MATERIAL_ALUMINUM);
-    body[WORKSHOP_I_BEAM] = physics_world_add_shape(world, &s, vec3(-0.6f, 0.045f, -0.3f), around(0, 1, 0, 20.0f),
-                                                    ALUMINUM, PHYSICS_DYNAMICS_AUTO);
+bool workshop_populate(PhysicsWorld *world, int body[WORKSHOP_OBJECT_COUNT])
+{
+    /* Starting poses: things fall onto each other (rod onto the gel pad, bar across the beam...). */
+    static const struct { Vec3 position; float axis[3]; float degrees; } POSES[WORKSHOP_OBJECT_COUNT] = {
+        [WORKSHOP_GEL_PAD]      = {{0.6f, 0.026f, 0.2f},   {0, 1, 0}, 0.0f},
+        [WORKSHOP_STEEL_ROD]    = {{0.6f, 0.45f, 0.2f},    {0, 1, 0}, 0.0f},
+        [WORKSHOP_I_BEAM]       = {{-0.6f, 0.045f, -0.3f}, {0, 1, 0}, 20.0f},
+        [WORKSHOP_COPPER_BAR]   = {{-0.6f, 0.35f, -0.3f},  {0, 1, 0}, 80.0f},
+        [WORKSHOP_OAK_PLANK]    = {{-0.15f, 0.25f, 0.55f}, {0, 0, 1}, 12.0f},
+        [WORKSHOP_RUBBER_PUCK]  = {{0.1f, 0.6f, -0.5f},    {1, 0, 0}, 25.0f},
+        [WORKSHOP_PTFE_SHEET]   = {{0.1f, 0.01f, -0.5f},   {0, 1, 0}, 0.0f},
+        [WORKSHOP_BATTERY]      = {{1.2f, 0.06f, -0.4f},   {0, 1, 0}, -30.0f},
+        [WORKSHOP_FOAM_BLOCK]   = {{0.0f, 0.06f, 0.55f},   {0, 1, 0}, 0.0f},
+    };
 
-    /* Copper bus bar dropped across the I-beam. */
-    shape_init(&s, vec3(0.005f, 0.005f, 0.025f));
-    shape_box(&s, vec3(0, 0, 0), vec3(0.04f, 0.01f, 0.30f), quat_identity(), PHYSICS_MATERIAL_COPPER);
-    body[WORKSHOP_COPPER_BAR] = physics_world_add_shape(world, &s, vec3(-0.6f, 0.35f, -0.3f), around(0, 1, 0, 80.0f),
-                                                        COPPER, PHYSICS_DYNAMICS_AUTO);
-
-    /* Oak plank leaning on the foam block. */
-    shape_init(&s, vec3(0.02f, 0.01f, 0.02f));
-    shape_box(&s, vec3(0, 0, 0), vec3(0.40f, 0.02f, 0.10f), quat_identity(), PHYSICS_MATERIAL_WOOD);
-    body[WORKSHOP_OAK_PLANK] = physics_world_add_shape(world, &s, vec3(-0.15f, 0.25f, 0.55f), around(0, 0, 1, 12.0f),
-                                                       OAK, PHYSICS_DYNAMICS_AUTO);
-
-    /* Rubber puck (ice-hockey size) dropped flat. */
-    shape_init(&s, vec3(0.008f, 0.00625f, 0.008f));
-    shape_cylinder(&s, vec3(0, 0, 0), 0.038f, 0.025f, quat_identity(), PHYSICS_MATERIAL_RUBBER);
-    body[WORKSHOP_RUBBER_PUCK] = physics_world_add_shape(world, &s, vec3(0.1f, 0.6f, -0.5f), around(1, 0, 0, 25.0f),
-                                                         RUBBER, PHYSICS_DYNAMICS_AUTO);
-
-    /* PTFE sheet lying on the floor. */
-    shape_init(&s, vec3(0.02f, 0.003f, 0.02f));
-    shape_box(&s, vec3(0, 0, 0), vec3(0.20f, 0.003f, 0.20f), quat_identity(), PHYSICS_MATERIAL_PTFE);
-    body[WORKSHOP_PTFE_SHEET] = physics_world_add_shape(world, &s, vec3(0.1f, 0.01f, -0.5f), quat_identity(), PTFE,
-                                                        PHYSICS_DYNAMICS_AUTO);
-
-    /*
-     * Battery: polypropylene case (one cell thick) around the effective
-     * cell material, two lead terminal bumps on top.
-     */
-    shape_init(&s, vec3(0.151f / 15.0f, 0.01f, 0.065f / 7.0f));
-    shape_box(&s, vec3(0, 0, 0), vec3(0.151f, 0.094f, 0.065f), quat_identity(), PHYSICS_MATERIAL_POLYPROPYLENE);
-    shape_box(&s, vec3(0, 0, 0), vec3(0.151f - 2 * 0.151f / 15.0f, 0.074f, 0.065f - 2 * 0.065f / 7.0f),
-              quat_identity(), PHYSICS_MATERIAL_LEAD_ACID_CELL);
-    shape_box(&s, vec3(-0.055f, 0.057f, 0.0f), vec3(0.02f, 0.02f, 0.0186f), quat_identity(), PHYSICS_MATERIAL_LEAD);
-    shape_box(&s, vec3(0.055f, 0.057f, 0.0f), vec3(0.02f, 0.02f, 0.0186f), quat_identity(), PHYSICS_MATERIAL_LEAD);
-    body[WORKSHOP_BATTERY] = physics_world_add_shape(world, &s, vec3(1.2f, 0.06f, -0.4f), around(0, 1, 0, -30.0f), CASE,
-                                                     PHYSICS_DYNAMICS_AUTO);
-
-    /* EPS foam block (30 g) under the plank's end. */
-    shape_init(&s, vec3(0.025f, 0.025f, 0.025f));
-    shape_box(&s, vec3(0, 0, 0), vec3(0.10f, 0.10f, 0.10f), quat_identity(), PHYSICS_MATERIAL_EPS_FOAM);
-    body[WORKSHOP_FOAM_BLOCK] = physics_world_add_shape(world, &s, vec3(0.0f, 0.06f, 0.55f), quat_identity(), FOAM,
-                                                        PHYSICS_DYNAMICS_AUTO);
+    bool ok = true;
 
     for (int i = 0; i < WORKSHOP_OBJECT_COUNT; ++i)
-        if (body[i] < 0)
-            return false;
+    {
+        Vec3 axis = vec3(POSES[i].axis[0], POSES[i].axis[1], POSES[i].axis[2]);
 
-    return true;
+        body[i] = workshop_add_object(world, (WorkshopObject)i, POSES[i].position, around(axis.x, axis.y, axis.z, POSES[i].degrees));
+        ok = ok && body[i] >= 0;
+    }
+
+    return ok;
 }

@@ -235,9 +235,10 @@ static float damping_power(const PhysicsWorld *world, int t)
         rate = mat3_add(rate, mat3_outer(world->velocity[v[k]], b[k]));
 
     Mat3 F = physics_world_deformation(world, world->position, t);
-    Mat3 stress = neohookean_stress_differential(F, rate, world->tetMu[t], world->tetLambda[t]);
+    Mat3 deformation = neohookean_deformation_rate(F, rate);
+    Mat3 stress = neohookean_stress_differential(F, deformation, world->tetMu[t], world->tetLambda[t]);
 
-    return fmaxf(beta * world->restVolume[t] * mat3_ddot(stress, rate), 0.0f);
+    return fmaxf(beta * world->restVolume[t] * mat3_ddot(stress, deformation), 0.0f);
 }
 
 /* Impact losses at a contact go mostly into the more compliant side. */

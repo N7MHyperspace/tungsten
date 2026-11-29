@@ -385,7 +385,7 @@ static void test_workshop(void)
 
     float penetration = fmaxf(w.settings.contactThickness - resting, 0.0f);
 
-    snprintf(detail, sizeof(detail), "workshop at rest after 10 s (the rubber puck rolls on its edge for ~9 s: no rolling resistance): fastest rigid node %.1f mm/s (%s), rigid floor penetration %.1f mm; transient during impacts %.1f mm (rigid), %.1f mm (gel)",
+    snprintf(detail, sizeof(detail), "workshop at rest after 10 s: fastest rigid node %.1f mm/s (%s), rigid floor penetration %.1f mm; transient during impacts %.1f mm (rigid), %.1f mm (gel)",
              1000.0f * fastest, fastestBody >= 0 ? workshop_object_name((WorkshopObject)fastestBody) : "-", 1000.0f * penetration,
              1000.0f * transient, 1000.0f * (w.settings.contactThickness - deepestSoft));
     verdict("H6", fastest < 0.005f && penetration < 0.002f, detail);

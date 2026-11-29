@@ -105,6 +105,22 @@ typedef struct
     float rawStiffness;
     float rawDamping;
 
+    /*
+     * Slowly tracked rest gap (~50 ms): the spring carries vibration,
+     * not the static load. Re-zeroing it every physics step stopped the
+     * energy pumping of a rolling body but snapped the force at 60 Hz
+     * (an audible buzz at 60 Hz harmonics).
+     */
+    float gapOffset;
+
+    /*
+     * Couplings in use (per sample): they glide to the physics' new
+     * values over a few ms instead of jumping every physics step.
+     */
+    float normalCouplingA[SOUND_MAX_MODES];
+    float normalCouplingB[SOUND_MAX_MODES];
+    bool couplingsReady;
+
     /* Smoothed per sample to avoid steps at the physics rate. */
     float normalForce;
     float slipSpeed;
@@ -143,6 +159,7 @@ typedef struct
     float delaySmoothing;               /* per-sample smoothing factor */
     float diffuseHighPass;              /* one-pole high-pass pole     */
     float parameterSmoothing;
+    float restGapTracking;              /* per sample, ~50 ms         */
 
 } Acoustics;
 

@@ -33,6 +33,18 @@ typedef enum
 
 } WorkshopObject;
 
+/*
+ * The catalogue: shape (materials included) and colour of each object,
+ * in its own frame (centred near its centre of mass). Used by the scene
+ * and by tests that spawn parts one at a time.
+ */
+struct Shape;
+
+void workshop_object_shape(WorkshopObject object, struct Shape *shape, Vec3 *color);
+
+/* Adds one object at a pose; returns the body index or -1. */
+int workshop_add_object(PhysicsWorld *world, WorkshopObject object, Vec3 position, Quat orientation);
+
 /* Adds every object; body[i] receives each object's body index. Returns false on failure. */
 bool workshop_populate(PhysicsWorld *world, int body[WORKSHOP_OBJECT_COUNT]);
 

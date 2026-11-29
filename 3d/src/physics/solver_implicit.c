@@ -326,7 +326,8 @@ static void residual_full(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 
                     mat3_outer(vec3_scale(vec3_sub(x1[v[k]], x0[v[k]]), 1.0f / h), b[k]));
 
             dampingStress = mat3_scale(
-                neohookean_stress_differential(Fm, velocityGradient, mu, lambda), world->tetBeta[t]);
+                neohookean_stress_differential(Fm, neohookean_deformation_rate(Fm, velocityGradient), mu, lambda),
+                world->tetBeta[t]);
         }
 
         for (int k = 0; k < 4; ++k)

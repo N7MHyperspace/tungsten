@@ -301,6 +301,18 @@ static double diffuse_gain(const PhysicsWorld *world, const SoundScene *sound, i
 
     double omega = 2.0 * PI * frequency;
     double efficiency = radiation_efficiency(frequency, sqrt(surface / PI));
+
+    /*
+     * Below the coincidence frequency f_c = c^2 / (2 pi) sqrt(rho h / D)
+     * bending waves are slower than sound and radiate poorly
+     * (efficiency ~ sqrt(f / f_c)). A soft gel's f_c is far above the
+     * audible range: without this its sliding was 106 dB.
+     */
+    double coincidence = SPEED_OF_SOUND_AIR * SPEED_OF_SOUND_AIR / (2.0 * PI) *
+                         sqrt(material->density * thickness / rigidity);
+
+    if (frequency < coincidence)
+        efficiency *= sqrt(frequency / coincidence);
     double modalDensity = 0.5 * area * sqrt(material->density * thickness / rigidity);
     double overlap = frequency * lossFactor * modalDensity;
 

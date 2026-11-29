@@ -36,4 +36,12 @@ Mat3 neohookean_stress_differential(Mat3 F, Mat3 dF, float mu, float lambda);
  */
 Mat3 neohookean_stress_differential_exact(Mat3 F, Mat3 dF, float mu, float lambda);
 
+/*
+ * The part of a deformation-gradient rate dF that is deformation, not
+ * rotation: sym(dF F^-1) F. Damping must act on this only; the simplified
+ * stress differential applied to the full dF also resisted rigid
+ * spinning (a thrown soft gel pad lost 91% of its spin in 1 s).
+ */
+Mat3 neohookean_deformation_rate(Mat3 F, Mat3 dF);
+
 #endif

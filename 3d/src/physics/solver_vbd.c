@@ -249,7 +249,8 @@ static void solve_vertex(VbdSolver *s, PhysicsWorld *world, int i, float h)
                     mat3_outer(vec3_scale(vec3_sub(world->position[v[k]], s->start[v[k]]), 1.0f / h), b[k]));
 
             P = mat3_add(P, mat3_scale(
-                neohookean_stress_differential(F, velocityGradient, world->tetMu[t], world->tetLambda[t]),
+                neohookean_stress_differential(F, neohookean_deformation_rate(F, velocityGradient), world->tetMu[t],
+                                               world->tetLambda[t]),
                 beta));
         }
 

@@ -37,6 +37,19 @@ Mat3 neohookean_stress_differential_exact(Mat3 F, Mat3 dF, float mu, float lambd
                     mat3_scale(cofactorChange, lambda * (j - 1.0f) - mu));
 }
 
+Mat3 neohookean_deformation_rate(Mat3 F, Mat3 dF)
+{
+    /*
+     * Spatial velocity gradient L = dF F^-1; its symmetric part D is the
+     * rate of deformation, its skew part the spin. D F is dF without the
+     * spin: a rigid rotation gives zero.
+     */
+    Mat3 l = mat3_mul(dF, mat3_inverse(F));
+    Mat3 d = mat3_scale(mat3_add(l, mat3_transpose(l)), 0.5f);
+
+    return mat3_mul(d, F);
+}
+
 Mat3 neohookean_stress_differential(Mat3 F, Mat3 dF, float mu, float lambda)
 {
     Mat3 cofactor = mat3_cofactor(F);
