@@ -9,7 +9,7 @@
 static const PhysicsMaterial MATERIALS[PHYSICS_MATERIAL_COUNT] = {
     [PHYSICS_MATERIAL_STEEL] = {
         .name = "steel", .youngModulus = 200e9f, .density = 7850.0f, .poissonRatio = 0.29f,
-        .yieldStrength = 350e6f, .lossFactor = 0.0010f,
+        .yieldStrength = 350e6f, .lossFactor = 0.0004f,
         .staticFriction = 0.74f, .kineticFriction = 0.57f, .stribeckVelocity = 0.010f,
         .roughness = 0.8e-6f, .asperitySpacing = 50e-6f, .acousticAbsorption = 0.01f,
         .thermalConductivity = 50.0f, .specificHeat = 490.0f, .thermalExpansion = 12e-6f, .emissivity = 0.30f,
@@ -18,7 +18,7 @@ static const PhysicsMaterial MATERIALS[PHYSICS_MATERIAL_COUNT] = {
     },
     [PHYSICS_MATERIAL_ALUMINUM] = {
         .name = "aluminum", .youngModulus = 69e9f, .density = 2700.0f, .poissonRatio = 0.33f,
-        .yieldStrength = 275e6f, .lossFactor = 0.0010f,
+        .yieldStrength = 275e6f, .lossFactor = 0.0003f,
         .staticFriction = 0.61f, .kineticFriction = 0.47f, .stribeckVelocity = 0.010f,
         .roughness = 0.8e-6f, .asperitySpacing = 50e-6f, .acousticAbsorption = 0.01f,
         .thermalConductivity = 167.0f, .specificHeat = 896.0f, .thermalExpansion = 23e-6f, .emissivity = 0.10f,
@@ -138,8 +138,10 @@ static const PhysicsMaterial MATERIALS[PHYSICS_MATERIAL_COUNT] = {
 /*
  * Sources of the figures (typical values):
  *   steel     structural steel S355 (yield 355 MPa), machined surface;
- *             resistivity of carbon steel
- *   aluminum  6061-T6 (yield 275 MPa), machined surface
+ *             resistivity of carbon steel; loss factor of a plain bar
+ *             (2-6e-4; assembled structures reach 1e-3)
+ *   aluminum  6061-T6 (yield 275 MPa), machined surface; loss factor of
+ *             a plain bar (1-3e-4)
  *   glass     soda-lime; brittle, no plastic flow: contact yield taken
  *             as hardness / 3 (about 5.5 GPa / 3); polished surface,
  *             strong stiction when clean; resistivity falls steeply with

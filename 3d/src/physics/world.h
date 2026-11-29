@@ -206,6 +206,8 @@ typedef struct
     float bary[3];                  /* grabbed point on that triangle          */
 
     Vec3 target;                    /* where the spring pulls, m               */
+    Vec3 goal;                      /* where the user points, m                */
+    float reach;                    /* max distance target-point (force cap), m */
 
     float stiffness;                /* N/m                                     */
     float damping;                  /* N*s/m                                   */

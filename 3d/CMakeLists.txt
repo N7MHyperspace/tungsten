@@ -157,6 +157,10 @@ if(NOT EMSCRIPTEN)
     add_executable(validation_test tests/validation_test.c tests/lab.c src/world/workshop.c)
     target_link_libraries(validation_test PRIVATE tungsten_sound tungsten_physics)
 
+    add_executable(drag_test tests/drag_test.c src/world/workshop.c)
+    target_link_libraries(drag_test PRIVATE tungsten_physics)
+    add_test(NAME drag COMMAND drag_test)
+
     add_executable(sound_test tests/sound_test.c)
     target_link_libraries(sound_test PRIVATE tungsten_sound tungsten_physics)
 

@@ -96,6 +96,9 @@ static Vec3 quat_log(Quat d)
     return vec3_scale(vec3(d.x, d.y, d.z), angle / s);
 }
 
+/* Largest rotation per substep, rad (spin cap). */
+#define RIGID_MAX_TURN 0.25f
+
 /* Speed at which deep overlaps are pushed out, m/s. */
 #define RIGID_MAX_DEPENETRATION 1.0f
 
@@ -1073,6 +1076,7 @@ static void solve_positions(PhysicsWorld *world, RigidContact *list, int count, 
             continue;
         }
 
+
         /*
          * Rigid manifolds: exact block solve of the normal corrections
          * (all contacts reach their target together: a flat landing
@@ -1478,6 +1482,18 @@ void physics_rigid_step(PhysicsWorld *world, float dt)
             /* External: gravity, reactions from soft bodies (spread over the step). */
             r->velocity = vec3_madd(r->velocity, world->gravity, h);
             r->velocity = vec3_madd(r->velocity, r->pendingImpulse, 1.0f / (world->bodies[body].mass * (float)substeps));
+
+            /*
+             * Spin cap: at most RIGID_MAX_TURN rad per substep. Contacts
+             * are linearised over a substep; a puck whipped by the drag
+             * spring to 600 rad/s turned 0.6 rad per substep and its rim
+             * passed through a wall. The energy removed becomes heat (the
+             * books count it as dissipation).
+             */
+            float spinRate = vec3_length(r->angularVelocity);
+
+            if (spinRate * h > RIGID_MAX_TURN)
+                r->angularVelocity = vec3_scale(r->angularVelocity, RIGID_MAX_TURN / (spinRate * h));
 
             /* Reactions from soft bodies (angular part), spread over the step. */
             r->angularVelocity = vec3_add(r->angularVelocity,

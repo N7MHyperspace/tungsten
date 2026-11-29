@@ -74,6 +74,11 @@ for listening.
 8. **Damping resisted rigid rotation in the implicit and VBD solvers** (a spinning gel pad lost 91% of its spin in 1 s): damping now acts on the rate of deformation only.
 9. **Sound: friction regularisation and the contact spring shared no stability budget**; **parametric pumping** of a rolling body by jumping contact couplings (couplings now glide, the rest gap tracks slowly); **texture noise at zero slip** acted as a random-sign damper (140 dB after a slide stopped): texture now only while sliding, growing with speed; **sub-coincidence radiation** for soft materials.
 
+### Later changes
+
+- **Hard dragging broke the simulation** (`tests/drag_test.c`: each part whipped in fast circles and 2 m jumps for 6 s, then released). Fixes: the drag pulls like a hand (at most 3 g and 150 N; the anchor follows the cursor within that reach); rigid spin capped at 0.25 rad per substep; the energy guard no longer relaxes rigid bodies' nodes (it made a resting I-beam wobble, then explode). All 9 parts now pass.
+- **Metals rang too briefly**: loss factors of plain bars (steel 1e-3 -> 4e-4, aluminium 1e-3 -> 3e-4) and residual air damping 2/s -> 0.1/s. Ring T60: I-beam 0.43 -> 0.62 s, copper 0.52 -> 0.60 s, steel rod 0.75 s (2039 Hz mode). Acoustics now 34/49: the PTFE sheet's residual at rest rose to 3.4 dB SPL (A5).
+
 ### Known limitations (from this validation)
 
 - Soft bodies under XPBD lose angular momentum when spinning (above).

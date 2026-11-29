@@ -11,7 +11,12 @@
 
 #define SPEED_OF_SOUND_AIR 343.0
 #define AIR_DENSITY 1.2                 /* kg/m^3 */
-#define AIR_DAMPING 2.0                 /* 1/s, added to every mode */
+/*
+ * Residual viscous air loss, 1/s (radiation damping is computed per mode
+ * from the radiated power; this placeholder used to be 2/s and made
+ * metals stop ringing too early).
+ */
+#define AIR_DAMPING 0.1
 #define MAX_AUDIBLE_FREQUENCY 16000.0f
 
 /* Hertz contact radius of curvature at a mesh corner (as in 2D). */

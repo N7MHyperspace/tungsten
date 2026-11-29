@@ -18,6 +18,16 @@
 #define DRAG_FREQUENCY 3.0f             /* Hz */
 #define DRAG_DAMPING_RATIO 0.7f
 
+/*
+ * A hand pulls with a limited force: at most DRAG_MAX_ACCELERATION times
+ * the body's mass, and DRAG_MAX_FORCE. The spring's anchor stays within
+ * the distance giving that force of the grabbed point, moving towards the
+ * user's goal. A linear spring to a target 2 m away accelerated a part at
+ * ~70 g and broke the simulation.
+ */
+#define DRAG_MAX_ACCELERATION 30.0f     /* m/s^2, about 3 g */
+#define DRAG_MAX_FORCE 150.0f           /* N                */
+
 PhysicsSettings physics_default_settings(void)
 {
     return (PhysicsSettings){
@@ -1045,9 +1055,17 @@ static void guard_energy(PhysicsWorld *world, double startEnergy, const double *
 
         for (int i = 0; i < world->nodeCount; ++i)
         {
-            /* Jacobi-preconditioned descent direction (alpha = 1: Newton); gaining bodies only. */
-            gradient[i] = weight[world->nodeBody[i]] > 0.0 ? vec3_scale(gradient[i], -1.0f / diagonal[i])
-                                                           : vec3(0.0f, 0.0f, 0.0f);
+            /*
+             * Jacobi-preconditioned descent direction (alpha = 1: Newton);
+             * gaining soft bodies only. A rigid body stores no relaxable
+             * energy in its nodes, and moving them one by one made the
+             * next step fit it slightly rotated: a resting I-beam started
+             * to wobble, then exploded.
+             */
+            int owner = world->nodeBody[i];
+            bool relax = weight[owner] > 0.0 && world->bodies[owner].dynamics != PHYSICS_DYNAMICS_RIGID;
+
+            gradient[i] = relax ? vec3_scale(gradient[i], -1.0f / diagonal[i]) : vec3(0.0f, 0.0f, 0.0f);
             longest = fmaxf(longest, vec3_length(gradient[i]));
             saved[i] = world->position[i];
         }
@@ -1144,10 +1162,14 @@ static void guard_energy(PhysicsWorld *world, double startEnergy, const double *
     free(diagonal);
 }
 
+static void drag_follow(PhysicsWorld *world);
+
 void physics_world_step(PhysicsWorld *world, float dt)
 {
     if (dt <= 0.0f || world->solver == NULL)
         return;
+
+    drag_follow(world);
 
     /*
      * Materials follow the temperatures. The elastic energy this changes
@@ -1493,9 +1515,12 @@ void physics_world_drag_begin(PhysicsWorld *world, const PhysicsRayHit *hit)
         .triangle = hit->triangle,
         .bary = {hit->bary[0], hit->bary[1], hit->bary[2]},
         .target = hit->point,
+        .goal = hit->point,
         .stiffness = mass * omega * omega,
         .damping = 2.0f * DRAG_DAMPING_RATIO * mass * omega
     };
+
+    world->drag.reach = fminf(DRAG_MAX_ACCELERATION * mass, DRAG_MAX_FORCE) / world->drag.stiffness;
 }
 
 static float drag_energy(const PhysicsWorld *world)
@@ -1510,10 +1535,26 @@ void physics_world_drag_move(PhysicsWorld *world, Vec3 target)
     if (!world->drag.active)
         return;
 
+    world->drag.goal = target;
+}
+
+/* Moves the spring's anchor towards the goal, within the force cap (work done by the user). */
+static void drag_follow(PhysicsWorld *world)
+{
+    if (!world->drag.active)
+        return;
+
+    Vec3 point = physics_drag_point(world, world->position);
+    Vec3 offset = vec3_sub(world->drag.goal, point);
+    float distance = vec3_length(offset);
+
+    if (distance > world->drag.reach)
+        offset = vec3_scale(offset, world->drag.reach / distance);
+
     /* Moving the target is work done by the user on the spring. */
     float before = drag_energy(world);
 
-    world->drag.target = target;
+    world->drag.target = vec3_add(point, offset);
 
     world->thermal.workInput += drag_energy(world) - before;
 }
