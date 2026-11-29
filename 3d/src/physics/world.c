@@ -1,10 +1,12 @@
 #include "physics/world.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "physics/collision.h"
 #include "physics/contact_model.h"
+#include "physics/incremental.h"
 #include "physics/neohookean.h"
 #include "physics/solver.h"
 #include "physics/tetmesh.h"
@@ -18,6 +20,8 @@ PhysicsSettings physics_default_settings(void)
 {
     return (PhysicsSettings){
         .xpbdSubsteps = 16,
+        .xpbdResolution = 1.0f,
+        .nominalStep = 1.0f / 60.0f,
         .newtonIterations = 12,
         .maxStepSplits = 4,
         .cgIterations = 60,
@@ -29,6 +33,8 @@ PhysicsSettings physics_default_settings(void)
         .poissonLimit = 0.45f,
         .materialDamping = true,
         .friction = true,
+        .restitution = true,
+        .energyProjection = true,
         .contactThickness = 0.005f,
         .contactStiffness = 1.0f
     };
@@ -210,6 +216,7 @@ void physics_world_clear(PhysicsWorld *world)
     th->workInput = 0.0;
     th->heatInput = 0.0;
     th->numericalError = 0.0;
+    th->guardRemoved = 0.0;
     th->pending = 0.0;
 
     physics_world_set_solver(world, world->solverKind);
@@ -409,6 +416,303 @@ static void exchange_heat(PhysicsWorld *world, double energy)
         world->temperature[i] += change;
 }
 
+/* Stiffness of a penalty contact as the energy books use it. */
+static float books_contact_stiffness(const PhysicsWorld *world, const PhysicsContact *c)
+{
+    float step = world->settings.nominalStep;
+
+    float h = world->solverKind == PHYSICS_SOLVER_VBD
+        ? step / (float)(world->settings.vbdSubsteps > 0 ? world->settings.vbdSubsteps : 1)
+        : 0.5f * step;
+
+    return incremental_contact_stiffness(world, c, h);
+}
+
+/*
+ * Gradient of the potential energy except gravity (elastic, penalty
+ * contacts, drag spring): the directions in which positions store
+ * energy. Gravity is left out so the projection does not move bodies.
+ */
+static void potential_gradient(const PhysicsWorld *world, Vec3 *gradient)
+{
+    for (int i = 0; i < world->nodeCount; ++i)
+        gradient[i] = vec3(0.0f, 0.0f, 0.0f);
+
+    for (int t = 0; t < world->tetCount; ++t)
+    {
+        const int *v = world->tets[t];
+        Vec3 b[4];
+
+        physics_tet_shape_gradients(world, t, b);
+
+        Mat3 P = neohookean_stress(physics_world_deformation(world, world->position, t),
+                                   world->tetMu[t], world->tetLambda[t]);
+
+        for (int k = 0; k < 4; ++k)
+            gradient[v[k]] = vec3_madd(gradient[v[k]], mat3_mul_vec(P, b[k]), world->restVolume[t]);
+    }
+
+    for (int i = 0; i < world->contactCount && world->solverKind != PHYSICS_SOLVER_XPBD; ++i)
+    {
+        const PhysicsContact *c = &world->contacts[i];
+        float gap = physics_contact_gap(world, world->position, c);
+
+        if (gap >= 0.0f)
+            continue;
+
+        Vec3 g = vec3_scale(c->normal, books_contact_stiffness(world, c) * gap);
+
+        gradient[c->node] = vec3_add(gradient[c->node], g);
+
+        if (c->kind == PHYSICS_CONTACT_TRIANGLE)
+            for (int k = 0; k < 3; ++k)
+                gradient[world->triangles[c->triangle][k]] =
+                    vec3_madd(gradient[world->triangles[c->triangle][k]], g, -c->bary[k]);
+    }
+
+    if (world->drag.active)
+    {
+        const int *t = world->triangles[world->drag.triangle];
+        Vec3 g = vec3_scale(vec3_sub(physics_drag_point(world, world->position), world->drag.target),
+                            world->drag.stiffness);
+
+        for (int k = 0; k < 3; ++k)
+            gradient[t[k]] = vec3_madd(gradient[t[k]], g, world->drag.bary[k]);
+    }
+}
+
+/*
+ * Diagonal stiffness of each node: inertia m/h^2 plus the elements'
+ * (mu + lambda) V |b|^2 plus penalty contact springs. Preconditions the
+ * position relaxation (a Jacobi-Newton step instead of steepest
+ * descent, which zigzags between stiff contacts and soft elements).
+ */
+static void diagonal_stiffness(const PhysicsWorld *world, float *diagonal)
+{
+    float h = world->settings.nominalStep;
+
+    for (int i = 0; i < world->nodeCount; ++i)
+        diagonal[i] = world->mass[i] / (h * h);
+
+    for (int t = 0; t < world->tetCount; ++t)
+    {
+        Vec3 b[4];
+
+        physics_tet_shape_gradients(world, t, b);
+
+        float stiffness = world->restVolume[t] * (world->tetMu[t] + world->tetLambda[t]);
+
+        for (int k = 0; k < 4; ++k)
+            diagonal[world->tets[t][k]] += stiffness * vec3_dot(b[k], b[k]);
+    }
+
+    for (int i = 0; i < world->contactCount && world->solverKind != PHYSICS_SOLVER_XPBD; ++i)
+    {
+        const PhysicsContact *c = &world->contacts[i];
+
+        if (physics_contact_gap(world, world->position, c) < 0.0f)
+            diagonal[c->node] += books_contact_stiffness(world, c);
+    }
+}
+
+/* Largest step of one position relaxation, m, and the number of rounds. */
+#define GUARD_MAX_DISPLACEMENT 0.02f
+#define GUARD_ROUNDS 10
+
+/*
+ * Energy guard: projects a step that created energy back onto the
+ * starting energy level.
+ *   1. Remove the excess from the kinetic energy relative to each
+ *      body's centre of mass (velocities scaled by one factor): linear
+ *      momentum and positions are untouched.
+ *   2. Excess left is stored in positions (an element crushed by a
+ *      hard contact, a contact that started penetrating): relax the
+ *      positions along the steepest descent of the potential energy in
+ *      the mass metric, dx_i = -alpha g_i / m_i, with alpha found by
+ *      bisection so the energy lands on the starting level.
+ */
+static void guard_energy(PhysicsWorld *world, double startEnergy)
+{
+    PhysicsEnergy now;
+
+    physics_world_energy(world, &now);
+
+    double excess = (double)now.total - startEnergy;
+
+    /*
+     * Above single-precision noise: the energy is a sum of terms of
+     * order |kinetic| + |gravity| + elastic, each rounded to ~1e-7.
+     */
+    double scaleOfTerms = fabs((double)now.kinetic) + fabs((double)now.gravitational) +
+                          fabs((double)now.elastic) + fabs((double)now.contact);
+    double tolerance = fmax(0.01, 1.0e-5 * scaleOfTerms);
+
+    if (!(excess > tolerance))
+        return;
+
+    PhysicsThermal *th = &world->thermal;
+
+    th->guardRemoved += excess;
+
+    /* 1. Relative kinetic energy. */
+    Vec3 centre[PHYSICS_MAX_BODIES];
+    double relative = 0.0;
+
+    for (int b = 0; b < world->bodyCount; ++b)
+    {
+        const PhysicsBody *body = &world->bodies[b];
+        Vec3 momentum = vec3(0.0f, 0.0f, 0.0f);
+
+        for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+            momentum = vec3_madd(momentum, world->velocity[i], world->mass[i]);
+
+        centre[b] = vec3_scale(momentum, 1.0f / body->mass);
+
+        for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+        {
+            Vec3 v = vec3_sub(world->velocity[i], centre[b]);
+            relative += 0.5 * world->mass[i] * vec3_dot(v, v);
+        }
+    }
+
+    double fromKinetic = excess < relative ? excess : relative;
+    float scale = relative > 0.0 ? (float)sqrt(1.0 - fromKinetic / relative) : 1.0f;
+
+    for (int b = 0; b < world->bodyCount; ++b)
+    {
+        const PhysicsBody *body = &world->bodies[b];
+
+        for (int i = body->firstNode; i < body->firstNode + body->nodeCount; ++i)
+            world->velocity[i] = vec3_add(centre[b], vec3_scale(vec3_sub(world->velocity[i], centre[b]), scale));
+    }
+
+    /* 2. Positions: steepest descent of the stored energy (mass metric). */
+    Vec3 *gradient = malloc(sizeof(Vec3) * (size_t)world->nodeCount);
+    Vec3 *saved = malloc(sizeof(Vec3) * (size_t)world->nodeCount);
+    float *diagonal = malloc(sizeof(float) * (size_t)world->nodeCount);
+
+    if (gradient == NULL || saved == NULL || diagonal == NULL)
+    {
+        free(gradient);
+        free(saved);
+        free(diagonal);
+        return;
+    }
+
+    for (int round = 0; round < GUARD_ROUNDS; ++round)
+    {
+        physics_world_energy(world, &now);
+
+        double current = now.total;
+
+        if (current - startEnergy <= tolerance)
+            break;
+
+        potential_gradient(world, gradient);
+        diagonal_stiffness(world, diagonal);
+
+        float longest = 0.0f;
+
+        for (int i = 0; i < world->nodeCount; ++i)
+        {
+            /* Jacobi-preconditioned descent direction (alpha = 1: Newton). */
+            gradient[i] = vec3_scale(gradient[i], -1.0f / diagonal[i]);
+            longest = fmaxf(longest, vec3_length(gradient[i]));
+            saved[i] = world->position[i];
+        }
+
+        if (!(longest > 0.0f))
+            break;
+
+        /* Energy along the descent: E(alpha). */
+#define GUARD_ENERGY_AT(alpha, out)                                                      \
+        do {                                                                            \
+            for (int i_ = 0; i_ < world->nodeCount; ++i_)                               \
+                world->position[i_] = vec3_madd(saved[i_], gradient[i_], (alpha));      \
+            physics_world_energy(world, &now);                                         \
+            (out) = isfinite(now.total) ? (double)now.total : 1.0e30;                   \
+        } while (0)
+
+
+        /* Golden-section search for the lowest energy on [0, alphaMax]. */
+        const float ratio = 0.6180340f;
+        float a = 0.0f;
+        /* alpha = 1 is a Jacobi-Newton step; never move a node more than the cap. */
+        float b = fminf(1.5f, GUARD_MAX_DISPLACEMENT / longest);
+        float c = b - ratio * (b - a);
+        float d = a + ratio * (b - a);
+        double fc, fd;
+
+        GUARD_ENERGY_AT(c, fc);
+        GUARD_ENERGY_AT(d, fd);
+
+        for (int iteration = 0; iteration < 20; ++iteration)
+        {
+            if (fc < fd)
+            {
+                b = d; d = c; fd = fc;
+                c = b - ratio * (b - a);
+                GUARD_ENERGY_AT(c, fc);
+            }
+            else
+            {
+                a = c; c = d; fc = fd;
+                d = a + ratio * (b - a);
+                GUARD_ENERGY_AT(d, fd);
+            }
+        }
+
+        float best = fc < fd ? c : d;
+        double bestEnergy = fc < fd ? fc : fd;
+
+        if (!(bestEnergy < current))
+        {
+            /* No improvement along this direction: keep the state. */
+            for (int i = 0; i < world->nodeCount; ++i)
+                world->position[i] = saved[i];
+            break;
+        }
+
+        if (bestEnergy - startEnergy <= tolerance)
+        {
+            /* Land on the starting level: bisection on [0, best]. */
+            float low = 0.0f;
+            float high = best;
+            double value;
+
+            for (int iteration = 0; iteration < 20; ++iteration)
+            {
+                float alpha = 0.5f * (low + high);
+
+                GUARD_ENERGY_AT(alpha, value);
+
+                if (value - startEnergy > tolerance)
+                    low = alpha;
+                else
+                    high = alpha;
+            }
+
+            GUARD_ENERGY_AT(high, value);
+            (void)value;
+            break;
+        }
+
+        GUARD_ENERGY_AT(best, bestEnergy);
+#undef GUARD_ENERGY_AT
+    }
+
+    /*
+     * The relaxation may leave a node a little past a wall (it has to
+     * move freely to relieve a crushed element; clamping it back would
+     * re-crush the element and restore the excess). XPBD's hard
+     * contacts put it back in the next substep.
+     */
+
+    free(gradient);
+    free(saved);
+    free(diagonal);
+}
+
 void physics_world_step(PhysicsWorld *world, float dt)
 {
     if (dt <= 0.0f || world->solver == NULL)
@@ -432,6 +736,10 @@ void physics_world_step(PhysicsWorld *world, float dt)
     physics_collision_detect(world, dt);
 
     world->solver->step(world->solver, world, dt);
+
+    if (world->settings.energyProjection)
+        guard_energy(world, (double)before.total);
+
 
     PhysicsEnergy after;
 
@@ -457,7 +765,9 @@ float physics_world_young_modulus(
 
     float limit = world->solverKind == PHYSICS_SOLVER_VBD
         ? world->settings.vbdStiffnessLimit
-        : world->settings.stiffnessLimit;
+        : world->solverKind == PHYSICS_SOLVER_IMPLICIT
+            ? world->settings.stiffnessLimit
+            : 0.0f;   /* XPBD: resolvable-stiffness cap, see thermal.c */
 
     if (limited && limit > 0.0f)
         e = fminf(e, limit);
@@ -623,6 +933,22 @@ void physics_world_energy(const PhysicsWorld *world, PhysicsEnergy *energy)
         Vec3 d = vec3_sub(physics_drag_point(world, world->position), world->drag.target);
 
         energy->drag = 0.5f * world->drag.stiffness * vec3_dot(d, d);
+    }
+
+    /*
+     * Contact springs of the penalty solvers: a penetrating node stores
+     * 1/2 k gap^2 (XPBD contacts are hard projections and store none).
+     */
+    for (int i = 0; i < world->contactCount && world->solverKind != PHYSICS_SOLVER_XPBD; ++i)
+    {
+        const PhysicsContact *c = &world->contacts[i];
+
+        float gap = physics_contact_gap(world, world->position, c);
+
+        if (gap >= 0.0f)
+            continue;
+
+        energy->contact += 0.5f * books_contact_stiffness(world, c) * gap * gap;
     }
 
     energy->total = energy->kinetic + energy->gravitational + energy->elastic +

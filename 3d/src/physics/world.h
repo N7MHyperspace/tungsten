@@ -35,6 +35,16 @@ typedef struct
     /* XPBD */
     int xpbdSubsteps;
 
+    /*
+     * XPBD is an elastodynamics integrator only while every element's
+     * vibration is resolved by the substep (omega h <= this factor);
+     * stiffer, it turns into a projection whose residual strains carry
+     * meaningless energy. Each body's Young's modulus is capped at
+     * rho (factor L / h)^2 (L = element size, h = substep).
+     */
+    float xpbdResolution;
+    float nominalStep;              /* world step used for the cap, s        */
+
     /* Implicit energy-momentum */
     int newtonIterations;
     int maxStepSplits;              /* halvings of a non-converging step       */
@@ -68,6 +78,16 @@ typedef struct
 
     bool materialDamping;           /* internal damping from the loss factor   */
     bool friction;
+    bool restitution;               /* contact bounce from the pair's e        */
+
+    /*
+     * Energy guard (all solvers): a step may never end with more
+     * mechanical energy than it started with. Unconverged iterations and
+     * contacts that start penetrating can create energy; such a step is
+     * projected back onto its starting energy level (Hairer, Lubich &
+     * Wanner, Geometric Numerical Integration, IV.4). On by default.
+     */
+    bool energyProjection;
 
     float contactThickness;         /* gap kept between surfaces, m            */
     float contactStiffness;         /* penalty, x (node mass / h^2)            */
@@ -166,6 +186,7 @@ typedef struct
     double workInput;               /* drag spring moved by the user         */
     double heatInput;               /* heat gun                              */
     double numericalError;          /* energy solvers created, cumulative    */
+    double guardRemoved;            /* of which the energy guard removed, J  */
 
     /*
      * Dissipated mechanical energy not yet turned into heat. Solver

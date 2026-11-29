@@ -74,16 +74,34 @@ float physics_thermal_update_materials(PhysicsWorld *world)
 {
     float before = elastic_energy(world);
 
-    bool limited = world->solverKind != PHYSICS_SOLVER_XPBD;
+    bool xpbd = world->solverKind == PHYSICS_SOLVER_XPBD;
+    bool limited = true;
     float ambient = world->thermal.ambient;
+
+    float substep = world->settings.nominalStep /
+                    (float)(world->settings.xpbdSubsteps > 0 ? world->settings.xpbdSubsteps : 1);
 
     for (int b = 0; b < world->bodyCount; ++b)
     {
         const PhysicsBody *body = &world->bodies[b];
         PhysicsMaterial material = *physics_material_get(body->material);
 
-        float limitedModulus = physics_world_young_modulus(world, body->material, limited);
+        float limitedModulus = physics_world_young_modulus(world, body->material, !xpbd);
         float baseBeta = physics_body_damping(world, b);
+
+        if (xpbd)
+        {
+            /* Resolvable stiffness: E <= rho (resolution L / h)^2. */
+            double volume = 0.0;
+
+            for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
+                volume += world->restVolumeReference[t];
+
+            float size = cbrtf(6.0f * (float)(volume / (body->tetCount > 0 ? body->tetCount : 1)));
+            float reach = world->settings.xpbdResolution * size / substep;
+
+            limitedModulus = fminf(limitedModulus, material.density * reach * reach);
+        }
 
         float poisson = material.poissonRatio;
 

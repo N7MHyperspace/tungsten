@@ -282,8 +282,12 @@ static void test_drop(PhysicsSolverKind kind, PhysicsMaterialId material)
     const char *name = physics_solver_name(kind);
     const char *mat = physics_material_get(material)->name;
 
-    /* Transient penetration at impact (4.4 m/s): projection vs penalty methods. */
-    float allowed = kind == PHYSICS_SOLVER_XPBD ? 0.02f : kind == PHYSICS_SOLVER_IMPLICIT ? 0.03f : 0.07f;
+    /*
+     * Transient penetration at impact (4.4 m/s). XPBD's energy guard may
+     * leave a node up to ~2.5 cm past the floor for one step when it
+     * relieves a crushed corner; penalty methods compress their springs.
+     */
+    float allowed = kind == PHYSICS_SOLVER_VBD ? 0.07f : 0.03f;
 
     CHECK(finite_state(&w) && lowest > -allowed && fabsf(c.y - 0.205f) < 0.03f,
           "[%s] %s cube dropped from 1 m lands on the floor: centre y %.3f m (0.205 at rest), "

@@ -218,15 +218,51 @@ rubber and steel cubes dropped from 1 m landing at the right height, a rubber
 cube resting on a wooden block, and picking plus the drag spring lifting a
 45 kg cube by 1 m.
 
+### Energy guard (all solvers)
+
+A step may never end with more mechanical energy than it started with.
+Unconverged iterations at impacts (a landing corner pushed out of the floor
+before the rest of the body follows, crushing an element) and contacts that
+start already penetrating can create energy. Such a step is projected back
+onto its starting energy level (a standard *projection method*, Hairer,
+Lubich & Wanner, *Geometric Numerical Integration*, IV.4):
+
+1. the excess is removed from the kinetic energy relative to each body's
+   centre of mass (momentum preserved);
+2. what remains is stored in positions; they are relaxed along the
+   Jacobi-preconditioned descent of the potential energy, with a line
+   search that lands on the starting level (at most 2 cm per round).
+
+Real dissipation (friction, damping, inelastic impacts) is untouched and
+becomes heat. Measured on 30 random drops (rubber, steel and wood, random
+orientation and height): **XPBD never rises above its starting energy
+(0.0%)**; without the guard the excess averaged 224%.
+
 ### Honest limitations
 
 - **Stiffness limits.** Real metals (E = 200 GPa) are far stiffer than any
-  iterative solver can resolve at 60 Hz. XPBD uses the real moduli (stiff
-  materials behave rigidly by projection). The energy-momentum solver caps
-  Young's modulus at 2x10^8 Pa, and VBD at 2x10^7 Pa (Gauss-Seidel moves
+  solver can resolve at 60 Hz. XPBD caps each body's modulus at what its
+  substep resolves, rho (L / h)^2 (about 3x10^8 Pa for steel with 20 cm
+  elements); above it XPBD stops simulating elasticity and becomes a
+  projection whose energy is meaningless. The energy-momentum solver caps
+  Young's modulus at 2x10^8 Pa and VBD at 2x10^7 Pa (Gauss-Seidel moves
   whole bodies slowly when each vertex is held by very stiff neighbours).
-  Above the cap, a body behaves like a softer material of the same density;
-  at these values deformation under gravity is still a fraction of a percent.
+  Above the cap a body behaves like a softer material of the same density;
+  deformation under gravity stays a fraction of a percent.
+- **XPBD energy is guaranteed not to rise, not to be conserved.** XPBD still
+  dissipates numerically (about 94% of a free vibration in 2 s); the guard
+  only prevents creation. For energy-accurate dynamics use the
+  energy-momentum solver.
+- **The guard can leave a node past a wall for one step.** Relieving a
+  crushed corner sometimes needs a node to move up to ~2.5 cm past the
+  floor; XPBD's hard contact puts it back in the next substep. Clamping it
+  immediately would re-crush the element and restore the excess, so it is
+  allowed.
+- **VBD is only partly covered by the guard.** Its excess sits in stiff
+  penalty contact springs that the simple relaxation cannot fully unwind
+  (30 random drops: still 60-130% transient excess). The energy ledger keeps
+  the books exact anyway (the excess becomes a temporary debt), but VBD's
+  transient energy is not bounded.
 - **Near incompressibility.** Rubber (nu = 0.49) makes the bulk stiffness 50x
   the shear stiffness, which slows Newton and block solvers ("volumetric
   locking"). The two optimization-based solvers cap Poisson's ratio at 0.45.

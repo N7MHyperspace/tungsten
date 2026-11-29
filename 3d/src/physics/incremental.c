@@ -44,7 +44,7 @@ float incremental_contact_damping(const PhysicsWorld *world, const PhysicsContac
      * XPBD. Real surfaces absorb such tiny bounces (adhesion,
      * micro-slip); without this, resting stacks keep chattering.
      */
-    float restingSpeed = 2.0f * vec3_length(world->gravity) / 60.0f;
+    float restingSpeed = 2.0f * vec3_length(world->gravity) * world->settings.nominalStep;
 
     if (contact->approachSpeed < restingSpeed)
         return 2.0f * sqrtf(stiffness * world->mass[contact->node]);

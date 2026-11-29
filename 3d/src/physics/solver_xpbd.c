@@ -12,12 +12,17 @@
  * velocity-level dynamic friction and restitution (Macklin et al.
  * 2020, "Detailed Rigid Body Simulation with Extended Position Based
  * Dynamics").
+ *
+ * Energy: unconverged Gauss-Seidel projections can create energy at
+ * impacts; the world's energy guard (physics_world_step) projects such
+ * steps back onto the starting energy level.
  */
 
 #include "physics/solver.h"
 
 #include <stdlib.h>
 
+#include "physics/incremental.h"
 #include "physics/neohookean.h"
 #include <string.h>
 
@@ -232,13 +237,17 @@ static Vec3 anchor_velocity(const PhysicsWorld *world, const Vec3 *velocity, con
                     vec3_scale(velocity[t[2]], c->bary[2]));
 }
 
+/*
+ * Contacts: position-level non-penetration and static friction (hard
+ * projections), velocity-level dynamic friction and restitution
+ * (Macklin et al. 2020). Hard projections keep penetration minimal and
+ * store no spring energy.
+ */
 static void solve_contacts(PhysicsWorld *world, XpbdSolver *solver)
 {
     for (int i = 0; i < world->contactCount; ++i)
     {
         PhysicsContact *c = &world->contacts[i];
-
-        solver->normalLambda[i] = 0.0f;
 
         float gap = physics_contact_gap(world, world->position, c);
 
@@ -253,7 +262,7 @@ static void solve_contacts(PhysicsWorld *world, XpbdSolver *solver)
         /* Non-penetration. */
         move_contact(world, c, vec3_scale(c->normal, -gap), weight);
 
-        solver->normalLambda[i] = -gap / weight;
+        solver->normalLambda[i] += -gap / weight;
         c->active = true;
 
         if (!world->settings.friction)
@@ -376,7 +385,8 @@ static void velocity_pass(PhysicsWorld *world, XpbdSolver *solver, float h)
         }
 
         /* Restitution, skipped for resting contacts (gravity scale). */
-        float restitution = fabsf(normalSpeedBefore) > 2.0f * gravity * h ? c->restitution : 0.0f;
+        float restitution = world->settings.restitution &&
+                            fabsf(normalSpeedBefore) > 2.0f * gravity * h ? c->restitution : 0.0f;
         float target = fmaxf(-restitution * normalSpeedBefore, 0.0f);
 
         change = vec3_madd(change, c->normal, target - normalSpeed);
@@ -417,6 +427,9 @@ static void xpbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
             }
         }
 
+        for (int i = 0; i < world->contactCount; ++i)
+            solver->normalLambda[i] = 0.0f;
+
         solve_elements(world, solver, h);
         solve_drag(world, h);
         solve_contacts(world, solver);
@@ -446,6 +459,7 @@ static void xpbd_destroy(PhysicsSolver *base)
     free(solver->forceSum);
     free(solver->slipSum);
     free(solver->frictionWork);
+
     free(solver);
 }
 
