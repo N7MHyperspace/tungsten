@@ -31,6 +31,12 @@ typedef struct
     /* Last step's cost, for the HUD. */
     double stepMilliseconds;
 
+    /* Temperature overlay instead of the material colours. */
+    bool showTemperature;
+
+    /* Energy balance at the last reset (the books should stay there). */
+    double initialBalance;
+
 } Scene;
 
 bool scene_init(Scene *scene, const Room *room);
@@ -52,5 +58,9 @@ bool scene_grab(Scene *scene, Vec3 origin, Vec3 direction, Vec3 viewForward);
 void scene_drag(Scene *scene, Vec3 origin, Vec3 direction);
 
 void scene_release(Scene *scene);
+
+/* Heat gun on the surface under the ray (power in W), or off. */
+void scene_heat(Scene *scene, Vec3 origin, Vec3 direction, float power);
+void scene_heat_off(Scene *scene);
 
 #endif

@@ -5,10 +5,12 @@ with Emscripten, rendered with WebGL2 through SDL2. The goal is soft bodies
 simulated by a custom physics library, thermal energy that changes their
 mechanical properties, and sound that comes directly from the physics.
 
-> **Status: phase 2 of 4.** A custom soft-body physics library with three
+> **Status: phase 3 of 4.** A custom soft-body physics library with three
 > interchangeable solvers runs the scene: six boxes of real materials fall,
-> collide, stack and can be dragged with a spring. Thermal effects (phase 3)
-> and physics-coupled sound (phase 4) come next.
+> collide, stack and can be dragged with a spring. Every body carries heat:
+> friction, damping and impacts warm it, heat conducts through bodies and
+> contacts, and temperature changes the materials. Physics-coupled sound
+> (phase 4) comes next.
 > The 2D version lives in [`../2d`](../2d/README.md).
 
 ---
@@ -41,14 +43,18 @@ Run from this `3d/` folder in a Linux/WSL shell.
 | **Left mouse** drag | Pull an object with a spring (on a plane facing you, at the grabbed depth) |
 | **1** / **2** / **3** | Solver: XPBD / energy-momentum / Vertex Block Descent (switch any time) |
 | **R** | Reset the scene |
+| **H** (hold) | Heat gun (50 kW) on the surface under the cursor |
+| **T** | Temperature view (dark blue = room temperature, then red, orange, yellow, white at +300 K) |
 
 Keys are read by **physical position**, so both keyboard layouts work
 without settings. Looking up or down never makes you fly: movement stays
 parallel to the floor, and up/down are separate keys. The camera stays 25 cm
 away from every wall, the floor and the ceiling.
 
-The HUD at the top left shows the solver, frame rate, cost of a physics step
-and the energy of the scene.
+The HUD at the top left shows the solver, frame rate, cost of a physics step,
+kinetic energy, heat produced, the hottest point and the air temperature,
+and the **energy books**: how far motion + heat + heat lost to the walls has
+drifted from its value at the last reset. It stays at zero.
 
 ### Tests and captures
 
@@ -65,6 +71,9 @@ quit (useful for visual checks):
 ```bash
 TUNGSTEN_SOLVER=1 TUNGSTEN_CAPTURE=shot.bmp TUNGSTEN_CAPTURE_FRAMES=420 ./build/tungsten
 ```
+
+`TUNGSTEN_TEMPERATURE_VIEW=1` turns the temperature view on, and
+`TUNGSTEN_HEAT=1` aims the heat gun at the screen centre.
 
 ---
 
@@ -142,7 +151,7 @@ flowchart TB
 | `view/` | First-person camera: look, movement parallel to the floor, bounds, picking rays |
 | `input/` | SDL events → looking, movement, pointer callbacks for dragging |
 | `world/` | The closed room, and the scene: soft bodies, drag spring, per-frame surface mesh |
-| `physics/` | The physics library (next section) |
+| `physics/` | The physics library and its thermal model (next sections) |
 | `audio/` | Audio device, "is audio actually running", pause |
 | `app/` | Lifecycle, start gate, visibility, frame loop |
 
@@ -234,11 +243,128 @@ cube resting on a wooden block, and picking plus the drag spring lifting a
 
 ---
 
+## Heat
+
+`src/physics/thermal.c` gives every mesh node a temperature (stored in
+double precision: the energy books need micro-kelvin resolution) and its
+share of the body's heat capacity (m c_p).
+
+```mermaid
+flowchart LR
+    subgraph MECH["Mechanics (one step)"]
+        STEP["solver step"]
+        LOST["mechanical energy lost<br/>(before - after)"]
+    end
+
+    LEDGER[("ledger<br/>pending energy")]
+
+    subgraph WHERE["Placed in proportion to"]
+        FR["friction work<br/>at sliding contacts"]
+        DA["damping power<br/>per element"]
+        IM["impact energy m v^2<br/>at contacts hit"]
+    end
+
+    subgraph HEAT["Temperatures"]
+        NODES["nodes (m c_p)"]
+        AIR["room air"]
+        WALLS["walls<br/>(reservoir, 20 C)"]
+    end
+
+    STEP --> LOST --> LEDGER --> WHERE --> NODES
+    NODES -- "conduction (FEM)" --> NODES
+    NODES -- "contact conductance 2 a k" --> NODES
+    NODES -- "contact with walls" --> WALLS
+    NODES -- "convection 10 W/m2K" --> AIR
+    NODES -- "radiation (emissivity)" --> WALLS
+    AIR -- "convection" --> WALLS
+    NODES -. "expansion, E(T), damping(T),<br/>glass transition" .-> STEP
+```
+
+**Energy conservation.** Each step the world measures the mechanical energy
+(kinetic + gravity + elastic + spring) before and after the solver. The
+difference goes through a **ledger** into heat. A solver that briefly
+creates energy (XPBD's contact handling does, by a few hundred joules during
+impacts) leaves a debt that later dissipation repays, so heat never exceeds
+what was really lost. Material changes with temperature (expansion,
+stiffness) alter the elastic energy; that thermoelastic exchange is taken
+from or given to the heat. Heat leaving into the walls is counted. The
+result:
+
+```
+motion + heat in bodies and air + heat into walls + pending
+    - work you did with the drag spring - heat gun input  =  constant
+```
+
+The tests check this to better than 0.01 J for all three solvers.
+
+**Where heat appears.** The amount is the solver's actual dissipation; the
+location follows the mechanisms, in proportion to their local estimates:
+
+- **friction work** at sliding contacts, split between the two surfaces by
+  thermal effusivity sqrt(k rho c_p) (Blok's partition: steel on concrete
+  heats the concrete side more, rubber on steel heats the rubber);
+- **material damping** in each element (damping stress times strain rate);
+- **impacts**, at the contacts that were hit, mostly into the softer side.
+
+**Heat transfer.** Conduction inside bodies uses linear finite elements on
+the same tetrahedra. Touching bodies exchange heat through the Hertz contact
+area (constriction conductance 2 a k). Surfaces lose heat to the room air by
+convection and to the walls by radiation (each material's emissivity). The
+air, with its own heat capacity, loses heat to the walls.
+
+**Temperature changes the materials** (before every step, per element):
+
+| Effect | Model | Example |
+|---|---|---|
+| Thermal expansion | rest shape scaled by 1 + alpha dT | aluminum +100 K: +0.69% volume (test) |
+| Stiffness | E(T) = E0 (1 + s_E dT) | metals and wood soften; **rubber stiffens** (entropic elasticity, Gough-Joule) |
+| Damping | eta(T) = eta0 (1 + s_eta dT) | warm rubber is bouncier, warm plastic more damped |
+| Glass transition | smooth step to ~0.1% of E above T_soft | ABS above 105 C becomes rubbery and sags (test) |
+
+### Thermal properties
+
+| Material | k (W/m K) | c_p (J/kg K) | alpha (1/K) | Emissivity | s_E (1/K) | Softening |
+|---|---|---|---|---|---|---|
+| steel | 50 | 490 | 12e-6 | 0.30 | -2.6e-4 | |
+| aluminum | 167 | 896 | 23e-6 | 0.10 | -5e-4 | |
+| glass | 1.0 | 840 | 9e-6 | 0.92 | -1e-4 | 820 K |
+| wood | 0.17 | 1700 | 5e-6 | 0.90 | -3e-3 | |
+| plastic (ABS) | 0.17 | 1400 | 90e-6 | 0.90 | -4e-3 | 378 K (Tg) |
+| rubber | 0.15 | 2000 | 200e-6 | 0.90 | +3.4e-3 | |
+| concrete (walls) | 1.7 | 880 | 10e-6 | 0.90 | | |
+
+### Tests (`tests/thermal_test.c`)
+
+| Test | Result |
+|---|---|
+| Hot end of an isolated aluminum bar | heat conserved exactly; temperature range 100 K to 42 K in 30 s |
+| Rubber cube dropped, all three solvers | energy books exact (error < 0.01 J); heat = mechanical energy lost |
+| Steel block sliding on concrete at 0.92 m/s | friction makes ~540 W of heat (mu_k m g v = 640 W; the rest of the dissipation goes to the other mechanisms) |
+| Aluminum +100 K | volume +0.690% (theory 0.692%) |
+| ABS cube at 140 C | sags 0.75 mm below its expanded size under its own weight |
+| Rubber cube at 100 C | stiffer: sags less than at 20 C |
+| Heat gun 10 kW for 2 s | 20 kJ in, all accounted for |
+
+### Honest limitations
+
+- **Heat is slow at this scale, as in reality.** The bodies weigh 30 to
+  2750 kg, so friction from dragging warms a contact by fractions of a
+  kelvin, and heat diffuses over centimetres per minute. The heat gun is
+  50 kW (an industrial burner) so that effects show within seconds; mesh
+  nodes 20 cm apart still spread its heat over several kilograms.
+- **Mesh resolution.** One temperature per node, nodes 20 cm apart: hot
+  spots are as wide as an element.
+- **XPBD contacts are not energy-consistent.** During impacts they create a
+  few hundred joules; the ledger absorbs it, so heat is still correct, but
+  the energy-momentum solver is the one to use for energy studies.
+
+---
+
 ## Roadmap
 
 | Phase | Content | Status |
 |---|---|---|
 | 1 | Repository split (2d/ and 3d/), WebGL2 renderer, room, camera, start gate, tab pause | **done** |
 | 2 | Custom soft-body physics library: tetrahedral FEM bodies, three interchangeable solvers behind one interface (XPBD, energy-momentum, Vertex Block Descent), collisions with the room and between bodies, left-drag spring, energy and momentum tests | **done** |
-| 3 | Thermal energy in every volume (heat from friction, damping and deformation; conduction between touching bodies; exchange with air), with temperature-dependent stiffness and damping | next |
-| 4 | Audio from the physics itself: the soft-body meshes are the vibrating structures, contact forces drive them directly, and 3D sound reaches the listener at the camera | |
+| 3 | Thermal energy in every volume: heat from friction, damping and impacts with exact energy books; conduction inside and between bodies, into the walls; convection and radiation; expansion, temperature-dependent stiffness and damping, glass transition; heat gun and temperature view | **done** |
+| 4 | Audio from the physics itself: vibration modes computed from each body's own tetrahedral mesh (stiffness and mass, so temperature changes the pitch), driven directly by the solver's contact forces, impacts and friction; vibration passing between touching bodies; sound travelling through the room's air with wall reflections to the listener at the camera | next |

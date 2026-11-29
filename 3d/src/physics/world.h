@@ -118,6 +118,7 @@ typedef struct
     /* Results of the last step (for audio and diagnostics). */
     float normalForce;              /* N                                       */
     float slipSpeed;                /* m/s                                     */
+    float frictionPower;            /* W, friction work actually done          */
     float approachSpeed;            /* m/s, closing speed at first touch       */
     bool active;                    /* touching during the step                */
 
@@ -138,6 +139,58 @@ typedef struct
 
 } PhysicsDrag;
 
+/*
+ * Thermal state of the room and the energy books.
+ *
+ * Energy conservation: kinetic + potential + elastic + spring energy
+ * (mechanical), plus heat stored in the bodies and the room air, plus
+ * heat that has left into the walls (a large reservoir at constant
+ * temperature), equals the initial total plus what the user put in
+ * (drag work, heat gun).
+ */
+typedef struct
+{
+    bool enabled;
+
+    float ambient;                  /* initial temperature of everything, K  */
+    float wallTemperature;          /* walls: constant (large reservoir), K  */
+    double airTemperature;          /* room air, K                           */
+    float airHeatCapacity;          /* J/K                                    */
+
+    float convection;               /* surface to air, W/(m^2 K)             */
+    bool radiation;                 /* surface radiation to the walls        */
+    float wallConvection;           /* air to walls, W/(m^2 K)               */
+
+    /* Books, J (cumulative since the start). */
+    double heatToWalls;             /* conduction + radiation + air-to-wall  */
+    double workInput;               /* drag spring moved by the user         */
+    double heatInput;               /* heat gun                              */
+    double numericalError;          /* energy solvers created, cumulative    */
+
+    /*
+     * Dissipated mechanical energy not yet turned into heat. Solver
+     * energy fluctuations (negative dissipation) are owed here and
+     * repaid by later dissipation, instead of being taken from the heat.
+     */
+    double pending;
+
+    /* Last step, W. */
+    float frictionPower;
+    float dampingPower;
+    float residualPower;            /* impacts and solver dissipation        */
+
+} PhysicsThermal;
+
+/* Heat gun: deposits power on a surface point while active. */
+typedef struct
+{
+    bool active;
+    int triangle;
+    float bary[3];
+    float power;                    /* W */
+
+} PhysicsHeater;
+
 typedef struct
 {
     float kinetic;                  /* J */
@@ -145,7 +198,12 @@ typedef struct
     float elastic;                  /* J */
     float contact;                  /* J, penalty springs */
     float drag;                     /* J, drag spring */
-    float total;
+    float total;                    /* mechanical total */
+
+    double heat;                    /* J, stored in bodies and air above ambient */
+    double balance;                 /* mechanical + heat + to walls + pending
+                                       - inputs: constant when energy is
+                                       conserved */
 
 } PhysicsEnergy;
 
@@ -165,14 +223,28 @@ typedef struct PhysicsWorld
     float *inverseMass;
     int *nodeBody;
     unsigned char *surfaceNode;     /* 1 if on a boundary triangle             */
+    double *temperature;            /* K (double: heat books need ~1e-6 K)     */
+    float *heatCapacity;            /* J/K (lumped m c_p)                      */
 
     /* Tetrahedra */
     int tetCount;
     int tetCapacity;
     int (*tets)[4];
-    Mat3 *restInverse;              /* Dm^-1                                   */
-    float *restVolume;              /* m^3                                     */
+    Mat3 *restInverse;              /* Dm^-1 at the current temperature        */
+    float *restVolume;              /* m^3 at the current temperature          */
     int *tetBody;
+
+    /* Reference shape (at the ambient temperature) */
+    Mat3 *restInverseReference;
+    float *restVolumeReference;
+
+    /*
+     * Effective material of each element (temperature dependent, with
+     * the active solver's stiffness limits applied). Solvers read these.
+     */
+    float *tetMu;                   /* Pa                                      */
+    float *tetLambda;               /* Pa                                      */
+    float *tetBeta;                 /* stiffness-proportional damping, s       */
 
     /* Boundary triangles */
     int triangleCount;
@@ -195,6 +267,8 @@ typedef struct PhysicsWorld
     int contactCapacity;
 
     PhysicsDrag drag;
+    PhysicsHeater heater;
+    PhysicsThermal thermal;
 
     PhysicsSolverKind solverKind;
     struct PhysicsSolver *solver;
@@ -276,6 +350,13 @@ bool physics_world_raycast(
 void physics_world_drag_begin(PhysicsWorld *world, const PhysicsRayHit *hit);
 void physics_world_drag_move(PhysicsWorld *world, Vec3 target);
 void physics_world_drag_end(PhysicsWorld *world);
+
+/* Points the heat gun at a surface point, or switches it off. */
+void physics_world_heat(PhysicsWorld *world, const PhysicsRayHit *hit, float power);
+void physics_world_heat_off(PhysicsWorld *world);
+
+/* Temperature extremes of all nodes, K. */
+void physics_world_temperature_range(const PhysicsWorld *world, float *minimum, float *maximum);
 
 /* Current position of the grabbed point. */
 Vec3 physics_world_drag_point(const PhysicsWorld *world);

@@ -33,6 +33,7 @@ void input_release(Input *input)
         input->pointer.pointer_up(input->pointer.context, 0.0f, 0.0f);
 
     input->pointerHeld = false;
+    input->heating = false;
     input->lookX = 0.0f;
     input->lookY = 0.0f;
     input->move = vec3(0.0f, 0.0f, 0.0f);
@@ -42,10 +43,12 @@ static void update_movement(Input *input)
 {
     input->move = vec3(0.0f, 0.0f, 0.0f);
 
+    const Uint8 *keys = SDL_GetKeyboardState(NULL);
+
+    input->heating = !input->looking && keys[SDL_SCANCODE_H];
+
     if (!input->looking)
         return;
-
-    const Uint8 *keys = SDL_GetKeyboardState(NULL);
 
     float right = (float)keys[SDL_SCANCODE_D] - (float)keys[SDL_SCANCODE_A];
     float up = (float)keys[SDL_SCANCODE_SPACE] - (float)keys[SDL_SCANCODE_Q];
@@ -113,6 +116,9 @@ void input_process(Input *input)
                 break;
 
             case SDL_MOUSEMOTION:
+                input->mouseX = (float)event.motion.x;
+                input->mouseY = (float)event.motion.y;
+
                 if (input->looking)
                 {
                     input->lookX += (float)event.motion.xrel;

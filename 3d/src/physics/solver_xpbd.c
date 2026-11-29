@@ -33,11 +33,7 @@ typedef struct
     float *normalLambda;        /* per contact, this substep          */
     float *forceSum;            /* accumulated over the step          */
     float *slipSum;
-
-    /* Per body: Lame parameters and damping. */
-    float mu[PHYSICS_MAX_BODIES];
-    float lambda[PHYSICS_MAX_BODIES];
-    float beta[PHYSICS_MAX_BODIES];
+    float *frictionWork;        /* J over the step                    */
 
 } XpbdSolver;
 
@@ -87,6 +83,10 @@ static bool reserve_buffers(XpbdSolver *solver, int nodes, int contacts)
 
     capacity = solver->contactCapacity;
     if (!ensure((void **)&solver->slipSum, &capacity, contacts, sizeof(float)))
+        return false;
+
+    capacity = solver->contactCapacity;
+    if (!ensure((void **)&solver->frictionWork, &capacity, contacts, sizeof(float)))
         return false;
 
     solver->contactCapacity = capacity;
@@ -164,10 +164,8 @@ static void solve_elements(PhysicsWorld *world, XpbdSolver *solver, float h)
 {
     for (int t = 0; t < world->tetCount; ++t)
     {
-        int body = world->tetBody[t];
-
-        solve_tet(world, solver, t, solver->mu[body], solver->lambda[body],
-                  solver->beta[body], h);
+        solve_tet(world, solver, t, world->tetMu[t], world->tetLambda[t],
+                  world->tetBeta[t], h);
     }
 }
 
@@ -369,6 +367,12 @@ static void velocity_pass(PhysicsWorld *world, XpbdSolver *solver, float h)
             float reduction = fminf(c->kineticFriction * force * h * weight, slip);
 
             change = vec3_madd(change, tangential, -reduction / slip);
+
+            /*
+             * Work of the friction impulse J = reduction / weight while
+             * the slip speed falls from `slip` to `slip - reduction`.
+             */
+            solver->frictionWork[i] += (reduction / weight) * (slip - 0.5f * reduction);
         }
 
         /* Restitution, skipped for resting contacts (gravity scale). */
@@ -392,14 +396,8 @@ static void xpbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
     {
         solver->forceSum[i] = 0.0f;
         solver->slipSum[i] = 0.0f;
+        solver->frictionWork[i] = 0.0f;
         world->contacts[i].active = false;
-    }
-
-    /* Material parameters as XPBD sees them (full stiffness). */
-    for (int b = 0; b < world->bodyCount; ++b)
-    {
-        physics_world_body_lame(world, b, false, &solver->mu[b], &solver->lambda[b]);
-        solver->beta[b] = physics_body_damping(world, b);
     }
 
     int substeps = world->settings.xpbdSubsteps > 0 ? world->settings.xpbdSubsteps : 1;
@@ -434,6 +432,7 @@ static void xpbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
     {
         world->contacts[i].normalForce = solver->forceSum[i] / (float)substeps;
         world->contacts[i].slipSpeed = solver->slipSum[i] / (float)substeps;
+        world->contacts[i].frictionPower = solver->frictionWork[i] / dt;
     }
 }
 
@@ -446,6 +445,7 @@ static void xpbd_destroy(PhysicsSolver *base)
     free(solver->normalLambda);
     free(solver->forceSum);
     free(solver->slipSum);
+    free(solver->frictionWork);
     free(solver);
 }
 

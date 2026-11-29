@@ -47,6 +47,13 @@ void mesh_builder_add_triangle(
     float grid
 );
 
+/* Triangle with a colour per corner (flat normal). */
+void mesh_builder_add_triangle_colors(
+    MeshBuilder *builder,
+    Vec3 a, Vec3 b, Vec3 c,
+    Vec3 colorA, Vec3 colorB, Vec3 colorC
+);
+
 /* Quad a-b-c-d, counter-clockwise when seen from the front. */
 void mesh_builder_add_quad(
     MeshBuilder *builder,

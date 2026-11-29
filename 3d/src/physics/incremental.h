@@ -10,23 +10,13 @@
  *          + sum k/2 gap(x)^2   (gap < 0)                  contact penalty
  *          + k_d/2 |p(x) - target|^2                       drag spring
  *
+ * (materials per element, see world->tetMu / tetLambda / tetBeta),
  * plus dissipative forces evaluated at the step velocity (x - x0)/h:
  * stiffness-proportional material damping, contact damping (from the
  * restitution coefficient) and smoothed Coulomb friction.
  */
 
 #include "physics/solver.h"
-
-typedef struct
-{
-    float mu[PHYSICS_MAX_BODIES];
-    float lambda[PHYSICS_MAX_BODIES];
-    float beta[PHYSICS_MAX_BODIES];         /* material damping, s */
-
-} IncrementalMaterials;
-
-/* Lame parameters (stiffness-limited) and damping of every body. */
-void incremental_materials(const PhysicsWorld *world, IncrementalMaterials *materials);
 
 /* Penalty stiffness of a contact for step h, N/m. */
 float incremental_contact_stiffness(const PhysicsWorld *world, const PhysicsContact *contact, float h);

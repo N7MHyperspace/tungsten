@@ -16,6 +16,7 @@
  *                      physical Q (A on AZERTY).
  *   Left button        pointer events for the application (drag
  *                      springs), reported only while not looking.
+ *   H (held)           heat gun on the surface under the cursor.
  *   Other keys         reported to the application while not looking.
  *
  * Keys are read by physical position (scancodes), so the layout of
@@ -46,6 +47,11 @@ typedef struct
 
     float lookX;            /* mouse movement this frame, pixels      */
     float lookY;
+
+    float mouseX;           /* cursor position, window pixels         */
+    float mouseY;
+
+    bool heating;           /* heat key (physical H) held, not looking */
 
     Vec3 move;              /* x right, y up, z forward, -1..1        */
 

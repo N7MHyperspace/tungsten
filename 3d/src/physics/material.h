@@ -65,6 +65,27 @@ typedef struct
      */
     float acousticAbsorption;
 
+    /* Thermal properties */
+    float thermalConductivity;  /* k, W/(m K)                            */
+    float specificHeat;         /* c_p, J/(kg K)                         */
+    float thermalExpansion;     /* linear coefficient alpha, 1/K         */
+    float emissivity;           /* thermal radiation, 0..1               */
+
+    /*
+     * Temperature dependence, relative change per kelvin around room
+     * temperature: E(T) = E0 (1 + s_E (T - T0)), eta(T) likewise.
+     * Rubber stiffens when heated (entropic elasticity, s_E ~ +1/T0).
+     */
+    float modulusTemperatureCoefficient;   /* s_E, 1/K               */
+    float dampingTemperatureCoefficient;   /* s_eta, 1/K             */
+
+    /*
+     * Softening (glass transition), 0 = none: above it the modulus
+     * falls by about two orders of magnitude over a few `width` K.
+     */
+    float softeningTemperature;            /* K                      */
+    float softeningWidth;                  /* K                      */
+
 } PhysicsMaterial;
 
 /* Lame parameters mu (shear modulus) and lambda from E and nu, Pa. */

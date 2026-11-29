@@ -29,6 +29,14 @@ static const BodyDefinition BODIES[] = {
 
 #define BODY_COUNT (int)(sizeof(BODIES) / sizeof(BODIES[0]))
 
+static void remember_balance(Scene *scene)
+{
+    PhysicsEnergy energy;
+
+    physics_world_energy(&scene->physics, &energy);
+    scene->initialBalance = energy.balance;
+}
+
 static void populate(Scene *scene)
 {
     physics_world_clear(&scene->physics);
@@ -41,6 +49,8 @@ static void populate(Scene *scene)
                               quat_axis_angle(d->axis, d->angle), CELL_SIZE,
                               d->material, d->color);
     }
+
+    remember_balance(scene);
 }
 
 bool scene_init(Scene *scene, const Room *room)
@@ -100,6 +110,39 @@ void scene_step(Scene *scene, float dt)
                               (double)SDL_GetPerformanceFrequency();
 }
 
+/*
+ * Temperature colour map (linear RGB) for a temperature rise in K:
+ * ambient dark blue, then red, orange, yellow, white at +300 K;
+ * below ambient towards cyan.
+ */
+static Vec3 heat_color(float rise)
+{
+    static const Vec3 STOPS[5] = {
+        {0.05f, 0.07f, 0.20f},
+        {0.70f, 0.03f, 0.02f},
+        {1.00f, 0.30f, 0.02f},
+        {1.00f, 0.80f, 0.10f},
+        {1.00f, 1.00f, 0.85f}
+    };
+
+    if (rise < 0.0f)
+    {
+        float u = tg_clampf(-rise / 50.0f, 0.0f, 1.0f);
+
+        return vec3_add(vec3_scale(STOPS[0], 1.0f - u), vec3_scale(vec3(0.1f, 0.6f, 0.9f), u));
+    }
+
+    float u = tg_clampf(rise / 300.0f, 0.0f, 1.0f) * 4.0f;
+    int i = (int)u;
+
+    if (i >= 4)
+        return STOPS[4];
+
+    float f = u - (float)i;
+
+    return vec3_add(vec3_scale(STOPS[i], 1.0f - f), vec3_scale(STOPS[i + 1], f));
+}
+
 void scene_draw(Scene *scene, Renderer *renderer)
 {
     const PhysicsWorld *w = &scene->physics;
@@ -112,8 +155,33 @@ void scene_draw(Scene *scene, Renderer *renderer)
     {
         const int *t = w->triangles[f];
 
-        mesh_builder_add_triangle(builder, w->position[t[0]], w->position[t[1]], w->position[t[2]],
-                                  w->bodies[w->triangleBody[f]].color, 0.0f);
+        if (scene->showTemperature)
+        {
+            float ambient = w->thermal.ambient;
+
+            mesh_builder_add_triangle_colors(builder,
+                w->position[t[0]], w->position[t[1]], w->position[t[2]],
+                heat_color((float)w->temperature[t[0]] - ambient),
+                heat_color((float)w->temperature[t[1]] - ambient),
+                heat_color((float)w->temperature[t[2]] - ambient));
+        }
+        else
+        {
+            mesh_builder_add_triangle(builder, w->position[t[0]], w->position[t[1]], w->position[t[2]],
+                                      w->bodies[w->triangleBody[f]].color, 0.0f);
+        }
+    }
+
+    if (w->heater.active && w->heater.triangle < w->triangleCount)
+    {
+        const int *t = w->triangles[w->heater.triangle];
+        const float *b = w->heater.bary;
+
+        Vec3 spot = vec3_add(vec3_add(vec3_scale(w->position[t[0]], b[0]),
+                                      vec3_scale(w->position[t[1]], b[1])),
+                             vec3_scale(w->position[t[2]], b[2]));
+
+        mesh_builder_add_box(builder, spot, vec3(0.03f, 0.03f, 0.03f), vec3(1.0f, 0.35f, 0.05f));
     }
 
     /* Drag spring: markers at the grabbed point and at the target. */
@@ -169,6 +237,21 @@ void scene_drag(Scene *scene, Vec3 origin, Vec3 direction)
     room_inner_bounds(&scene->room, 0.05f, &lo, &hi);
 
     physics_world_drag_move(&scene->physics, vec3_clamp(target, lo, hi));
+}
+
+void scene_heat(Scene *scene, Vec3 origin, Vec3 direction, float power)
+{
+    PhysicsRayHit hit;
+
+    if (physics_world_raycast(&scene->physics, origin, direction, &hit))
+        physics_world_heat(&scene->physics, &hit, power);
+    else
+        physics_world_heat_off(&scene->physics);
+}
+
+void scene_heat_off(Scene *scene)
+{
+    physics_world_heat_off(&scene->physics);
 }
 
 void scene_release(Scene *scene)

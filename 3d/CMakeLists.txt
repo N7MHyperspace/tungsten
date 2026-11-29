@@ -24,6 +24,7 @@ add_library(tungsten_physics STATIC
     src/physics/solver_xpbd.c
     src/physics/solver_implicit.c
     src/physics/solver_vbd.c
+    src/physics/thermal.c
 )
 
 target_include_directories(tungsten_physics PUBLIC src)
@@ -130,4 +131,9 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(physics_test PRIVATE tungsten_physics)
 
     add_test(NAME physics COMMAND physics_test)
+
+    add_executable(thermal_test tests/thermal_test.c)
+    target_link_libraries(thermal_test PRIVATE tungsten_physics)
+
+    add_test(NAME thermal COMMAND thermal_test)
 endif()

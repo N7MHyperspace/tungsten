@@ -68,7 +68,6 @@ typedef struct
     float *damping;
     float *startGap;        /* gap at x0                                */
 
-    IncrementalMaterials materials;
 
     /*
      * Step of the world (not of a split substep): contact stiffness
@@ -254,7 +253,6 @@ static float penalty_stiffness(float k, float gap)  /* d2E/dgap2 */
  */
 static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *residual, bool record)
 {
-    const IncrementalMaterials *m = &s->materials;
 
     const Vec3 *x1 = world->position;
     const Vec3 *x0 = s->start;
@@ -277,10 +275,9 @@ static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *r
     for (int t = 0; t < world->tetCount; ++t)
     {
         const int *v = world->tets[t];
-        int body = world->tetBody[t];
         float volume = world->restVolume[t];
-        float mu = m->mu[body];
-        float lambda = m->lambda[body];
+        float mu = world->tetMu[t];
+        float lambda = world->tetLambda[t];
 
         Vec3 b[4];
 
@@ -320,7 +317,7 @@ static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *r
         /* Material damping at the mid-step velocity. */
         Mat3 dampingStress = mat3_zero();
 
-        if (m->beta[body] > 0.0f)
+        if (world->tetBeta[t] > 0.0f)
         {
             Mat3 velocityGradient = mat3_zero();
 
@@ -329,7 +326,7 @@ static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *r
                     mat3_outer(vec3_scale(vec3_sub(x1[v[k]], x0[v[k]]), 1.0f / h), b[k]));
 
             dampingStress = mat3_scale(
-                neohookean_stress_differential(Fm, velocityGradient, mu, lambda), m->beta[body]);
+                neohookean_stress_differential(Fm, velocityGradient, mu, lambda), world->tetBeta[t]);
         }
 
         for (int k = 0; k < 4; ++k)
@@ -357,6 +354,7 @@ static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *r
             c->active = gapMid < 0.0f;
             c->normalForce = 0.0f;
             c->slipSpeed = 0.0f;
+            c->frictionPower = 0.0f;
         }
 
         if (gap0 >= 0.0f && gap1 >= 0.0f)
@@ -394,6 +392,12 @@ static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *r
         {
             c->normalForce = normalForce;
             c->slipSpeed = slip;
+
+            /* Friction force (smoothed Coulomb) times slip speed. */
+            c->frictionPower = world->settings.friction
+                ? c->kineticFriction * normalForce * slip * slip /
+                  sqrtf(slip * slip + INCREMENTAL_FRICTION_EPSILON * INCREMENTAL_FRICTION_EPSILON)
+                : 0.0f;
         }
     }
 
@@ -419,7 +423,6 @@ static void residual_at(ImplicitSolver *s, PhysicsWorld *world, float h, Vec3 *r
 static void jacobian_product(ImplicitSolver *s, PhysicsWorld *world, float h,
                              const Vec3 *in, Vec3 *out)
 {
-    const IncrementalMaterials *m = &s->materials;
     const Vec3 *xm = s->trial;
 
     float inertia = 2.0f / (h * h);
@@ -430,7 +433,6 @@ static void jacobian_product(ImplicitSolver *s, PhysicsWorld *world, float h,
     for (int t = 0; t < world->tetCount; ++t)
     {
         const int *v = world->tets[t];
-        int body = world->tetBody[t];
 
         Vec3 b[4];
 
@@ -450,9 +452,9 @@ static void jacobian_product(ImplicitSolver *s, PhysicsWorld *world, float h,
         float volume = world->restVolume[t];
 
         Mat3 dP = mat3_add(
-            mat3_scale(neohookean_stress_differential_exact(F, dF, m->mu[body], m->lambda[body]), 0.5f),
-            mat3_scale(neohookean_stress_differential(F, dF, m->mu[body], m->lambda[body]),
-                       m->beta[body] / h));
+            mat3_scale(neohookean_stress_differential_exact(F, dF, world->tetMu[t], world->tetLambda[t]), 0.5f),
+            mat3_scale(neohookean_stress_differential(F, dF, world->tetMu[t], world->tetLambda[t]),
+                       world->tetBeta[t] / h));
 
         for (int k = 0; k < 4; ++k)
             out[v[k]] = vec3_madd(out[v[k]], mat3_mul_vec(dP, b[k]), volume);
@@ -495,7 +497,6 @@ static void jacobian_product(ImplicitSolver *s, PhysicsWorld *world, float h,
 /* Inverse 3x3 diagonal blocks of the Jacobian (block Jacobi). */
 static void build_preconditioner(ImplicitSolver *s, PhysicsWorld *world, float h)
 {
-    const IncrementalMaterials *m = &s->materials;
     const Vec3 *xm = s->trial;
 
     float inertia = 2.0f / (h * h);
@@ -508,7 +509,6 @@ static void build_preconditioner(ImplicitSolver *s, PhysicsWorld *world, float h
     for (int t = 0; t < world->tetCount; ++t)
     {
         const int *v = world->tets[t];
-        int body = world->tetBody[t];
 
         Vec3 b[4];
 
@@ -516,14 +516,14 @@ static void build_preconditioner(ImplicitSolver *s, PhysicsWorld *world, float h
 
         Mat3 cofactor = mat3_cofactor(physics_world_deformation(world, xm, t));
 
-        float scale = world->restVolume[t] * (0.5f + m->beta[body] / h);
+        float scale = world->restVolume[t] * (0.5f + world->tetBeta[t] / h);
 
         for (int k = 0; k < 4; ++k)
         {
             Vec3 cb = mat3_mul_vec(cofactor, b[k]);
 
-            Mat3 local = mat3_add(mat3_scale(mat3_identity(), m->mu[body] * vec3_dot(b[k], b[k])),
-                                  mat3_scale(mat3_outer(cb, cb), m->lambda[body]));
+            Mat3 local = mat3_add(mat3_scale(mat3_identity(), world->tetMu[t] * vec3_dot(b[k], b[k])),
+                                  mat3_scale(mat3_outer(cb, cb), world->tetLambda[t]));
 
             block[v[k]] = mat3_add(block[v[k]], mat3_scale(local, scale));
         }
@@ -698,11 +698,10 @@ static bool integrate(ImplicitSolver *s, PhysicsWorld *world, float h)
 
     for (int t = 0; t < world->tetCount; ++t)
     {
-        int body = world->tetBody[t];
 
         s->startEnergy[t] = world->restVolume[t] * neohookean_energy(
             physics_world_deformation(world, s->start, t),
-            s->materials.mu[body], s->materials.lambda[body]);
+            world->tetMu[t], world->tetLambda[t]);
     }
 
     for (int i = 0; i < world->contactCount; ++i)
@@ -847,7 +846,6 @@ static void implicit_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
         return;
     }
 
-    incremental_materials(world, &s->materials);
 
     s->worldStep = dt;
 

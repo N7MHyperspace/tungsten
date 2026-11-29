@@ -8,6 +8,7 @@
 #include "physics/neohookean.h"
 #include "physics/solver.h"
 #include "physics/tetmesh.h"
+#include "physics/thermal.h"
 
 /* Drag spring: natural frequency with the grabbed body, and damping. */
 #define DRAG_FREQUENCY 3.0f             /* Hz */
@@ -75,6 +76,8 @@ static bool reserve_nodes(PhysicsWorld *w, int needed)
     GROW_NODES(inverseMass)
     GROW_NODES(nodeBody)
     GROW_NODES(surfaceNode)
+    GROW_NODES(temperature)
+    GROW_NODES(heatCapacity)
 
 #undef GROW_NODES
 
@@ -97,6 +100,11 @@ static bool reserve_tets(PhysicsWorld *w, int needed)
     GROW_TETS(restInverse)
     GROW_TETS(restVolume)
     GROW_TETS(tetBody)
+    GROW_TETS(restInverseReference)
+    GROW_TETS(restVolumeReference)
+    GROW_TETS(tetMu)
+    GROW_TETS(tetLambda)
+    GROW_TETS(tetBeta)
 
 #undef GROW_TETS
 
@@ -135,6 +143,20 @@ bool physics_world_init(PhysicsWorld *world, Vec3 boundsMin, Vec3 boundsMax)
     world->boundsMax = boundsMax;
     world->boundaryMaterial = PHYSICS_MATERIAL_CONCRETE;
 
+    Vec3 size = vec3_sub(boundsMax, boundsMin);
+    float roomVolume = size.x * size.y * size.z;
+
+    world->thermal = (PhysicsThermal){
+        .enabled = true,
+        .ambient = 293.15f,
+        .wallTemperature = 293.15f,
+        .airTemperature = 293.15f,
+        .airHeatCapacity = 1.2f * 1005.0f * roomVolume,  /* rho c V of the air */
+        .convection = 10.0f,       /* natural convection, W/(m^2 K) */
+        .radiation = true,
+        .wallConvection = 5.0f
+    };
+
     return physics_world_set_solver(world, PHYSICS_SOLVER_XPBD);
 }
 
@@ -150,6 +172,13 @@ void physics_world_destroy(PhysicsWorld *world)
     free(world->inverseMass);
     free(world->nodeBody);
     free(world->surfaceNode);
+    free(world->temperature);
+    free(world->heatCapacity);
+    free(world->restInverseReference);
+    free(world->restVolumeReference);
+    free(world->tetMu);
+    free(world->tetLambda);
+    free(world->tetBeta);
     free(world->tets);
     free(world->restInverse);
     free(world->restVolume);
@@ -171,7 +200,17 @@ void physics_world_clear(PhysicsWorld *world)
     world->bodyCount = 0;
     world->contactCount = 0;
     world->drag.active = false;
+    world->heater.active = false;
     world->time = 0.0;
+
+    PhysicsThermal *th = &world->thermal;
+
+    th->airTemperature = th->ambient;
+    th->heatToWalls = 0.0;
+    th->workInput = 0.0;
+    th->heatInput = 0.0;
+    th->numericalError = 0.0;
+    th->pending = 0.0;
 
     physics_world_set_solver(world, world->solverKind);
 }
@@ -245,6 +284,8 @@ int physics_world_add_box(
 
         world->restInverse[e] = mat3_inverse(dm);
         world->restVolume[e] = volume;
+        world->restInverseReference[e] = world->restInverse[e];
+        world->restVolumeReference[e] = volume;
         world->tetBody[e] = body;
 
         /* Lumped mass: a quarter of the element's mass to each node. */
@@ -293,6 +334,8 @@ int physics_world_add_box(
 
     tetmesh_free(&mesh);
 
+    physics_thermal_add_body(world, body);
+
     /* The topology changed: rebuild the solver's caches. */
     physics_world_set_solver(world, world->solverKind);
 
@@ -302,6 +345,8 @@ int physics_world_add_box(
 /* ---------------------------------------------------------------- */
 /* Solvers                                                            */
 /* ---------------------------------------------------------------- */
+
+static void exchange_heat(PhysicsWorld *world, double energy);
 
 const char *physics_solver_name(PhysicsSolverKind kind)
 {
@@ -335,7 +380,33 @@ bool physics_world_set_solver(PhysicsWorld *world, PhysicsSolverKind kind)
     world->solver = solver;
     world->solverKind = kind;
 
+    /*
+     * Stiffness limits depend on the solver; the elastic energy this
+     * changes is exchanged with the heat to keep the books exact.
+     */
+    float change = physics_thermal_update_materials(world);
+
+    if (world->thermal.enabled)
+        exchange_heat(world, -change);
+
     return true;
+}
+
+/* Moves energy between heat and the elastic energy (spread by capacity). */
+static void exchange_heat(PhysicsWorld *world, double energy)
+{
+    double capacity = 0.0;
+
+    for (int i = 0; i < world->nodeCount; ++i)
+        capacity += world->heatCapacity[i];
+
+    if (capacity <= 0.0)
+        return;
+
+    double change = energy / capacity;
+
+    for (int i = 0; i < world->nodeCount; ++i)
+        world->temperature[i] += change;
 }
 
 void physics_world_step(PhysicsWorld *world, float dt)
@@ -343,11 +414,31 @@ void physics_world_step(PhysicsWorld *world, float dt)
     if (dt <= 0.0f || world->solver == NULL)
         return;
 
+    /*
+     * Materials follow the temperatures. The elastic energy this changes
+     * (thermoelastic exchange) is taken from, or given to, the heat.
+     */
+    float thermoelastic = physics_thermal_update_materials(world);
+
+    if (world->thermal.enabled)
+        exchange_heat(world, -thermoelastic);
+
+    PhysicsEnergy before;
+
+    physics_world_energy(world, &before);
+
     memcpy(world->previous, world->position, sizeof(Vec3) * (size_t)world->nodeCount);
 
     physics_collision_detect(world, dt);
 
     world->solver->step(world->solver, world, dt);
+
+    PhysicsEnergy after;
+
+    physics_world_energy(world, &after);
+
+    /* Whatever mechanical energy disappeared becomes heat. */
+    physics_thermal_step(world, dt, (double)before.total - (double)after.total);
 
     world->time += dt;
 }
@@ -514,29 +605,17 @@ void physics_world_energy(const PhysicsWorld *world, PhysicsEnergy *energy)
 {
     memset(energy, 0, sizeof(*energy));
 
-    bool limited = world->solverKind != PHYSICS_SOLVER_XPBD;
-
     for (int i = 0; i < world->nodeCount; ++i)
     {
         energy->kinetic += 0.5f * world->mass[i] * vec3_dot(world->velocity[i], world->velocity[i]);
         energy->gravitational -= world->mass[i] * vec3_dot(world->gravity, world->position[i]);
     }
 
-    for (int b = 0; b < world->bodyCount; ++b)
+    for (int t = 0; t < world->tetCount; ++t)
     {
-        float mu;
-        float lambda;
+        Mat3 F = physics_world_deformation(world, world->position, t);
 
-        physics_world_body_lame(world, b, limited, &mu, &lambda);
-
-        const PhysicsBody *body = &world->bodies[b];
-
-        for (int t = body->firstTet; t < body->firstTet + body->tetCount; ++t)
-        {
-            Mat3 F = physics_world_deformation(world, world->position, t);
-
-            energy->elastic += world->restVolume[t] * neohookean_energy(F, mu, lambda);
-        }
+        energy->elastic += world->restVolume[t] * neohookean_energy(F, world->tetMu[t], world->tetLambda[t]);
     }
 
     if (world->drag.active)
@@ -548,6 +627,12 @@ void physics_world_energy(const PhysicsWorld *world, PhysicsEnergy *energy)
 
     energy->total = energy->kinetic + energy->gravitational + energy->elastic +
                     energy->contact + energy->drag;
+
+    const PhysicsThermal *th = &world->thermal;
+
+    energy->heat = physics_thermal_stored_heat(world);
+    energy->balance = (double)energy->total + energy->heat + th->heatToWalls +
+                      th->pending - th->workInput - th->heatInput;
 }
 
 /* ---------------------------------------------------------------- */
@@ -628,15 +713,60 @@ void physics_world_drag_begin(PhysicsWorld *world, const PhysicsRayHit *hit)
     };
 }
 
+static float drag_energy(const PhysicsWorld *world)
+{
+    Vec3 d = vec3_sub(physics_drag_point(world, world->position), world->drag.target);
+
+    return 0.5f * world->drag.stiffness * vec3_dot(d, d);
+}
+
 void physics_world_drag_move(PhysicsWorld *world, Vec3 target)
 {
-    if (world->drag.active)
-        world->drag.target = target;
+    if (!world->drag.active)
+        return;
+
+    /* Moving the target is work done by the user on the spring. */
+    float before = drag_energy(world);
+
+    world->drag.target = target;
+
+    world->thermal.workInput += drag_energy(world) - before;
 }
 
 void physics_world_drag_end(PhysicsWorld *world)
 {
+    /* Releasing the spring takes its stored energy away with it. */
+    if (world->drag.active)
+        world->thermal.workInput -= drag_energy(world);
+
     world->drag.active = false;
+}
+
+void physics_world_heat(PhysicsWorld *world, const PhysicsRayHit *hit, float power)
+{
+    world->heater = (PhysicsHeater){
+        .active = true,
+        .triangle = hit->triangle,
+        .bary = {hit->bary[0], hit->bary[1], hit->bary[2]},
+        .power = power
+    };
+}
+
+void physics_world_heat_off(PhysicsWorld *world)
+{
+    world->heater.active = false;
+}
+
+void physics_world_temperature_range(const PhysicsWorld *world, float *minimum, float *maximum)
+{
+    *minimum = world->thermal.ambient;
+    *maximum = world->thermal.ambient;
+
+    for (int i = 0; i < world->nodeCount; ++i)
+    {
+        *minimum = fminf(*minimum, (float)world->temperature[i]);
+        *maximum = fmaxf(*maximum, (float)world->temperature[i]);
+    }
 }
 
 Vec3 physics_world_drag_point(const PhysicsWorld *world)

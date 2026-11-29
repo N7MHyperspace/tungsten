@@ -69,6 +69,22 @@ void mesh_builder_add_triangle(
     push(builder, c, normal, color, grid);
 }
 
+void mesh_builder_add_triangle_colors(
+    MeshBuilder *builder,
+    Vec3 a, Vec3 b, Vec3 c,
+    Vec3 colorA, Vec3 colorB, Vec3 colorC
+)
+{
+    if (!reserve(builder, 3))
+        return;
+
+    Vec3 normal = vec3_normalize(vec3_cross(vec3_sub(b, a), vec3_sub(c, a)));
+
+    push(builder, a, normal, colorA, 0.0f);
+    push(builder, b, normal, colorB, 0.0f);
+    push(builder, c, normal, colorC, 0.0f);
+}
+
 void mesh_builder_add_quad(
     MeshBuilder *builder,
     Vec3 a, Vec3 b, Vec3 c, Vec3 d,

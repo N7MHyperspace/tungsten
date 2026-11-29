@@ -51,7 +51,6 @@ typedef struct
     float *stiffness;
     float *damping;
 
-    IncrementalMaterials materials;
 
 } VbdSolver;
 
@@ -214,7 +213,6 @@ static Vec3 contact_velocity(const PhysicsWorld *world, const VbdSolver *s,
 
 static void solve_vertex(VbdSolver *s, PhysicsWorld *world, int i, float h)
 {
-    const IncrementalMaterials *m = &s->materials;
 
     if (world->inverseMass[i] <= 0.0f)
         return;
@@ -229,7 +227,6 @@ static void solve_vertex(VbdSolver *s, PhysicsWorld *world, int i, float h)
     {
         int t = s->adjacencyTet[a];
         int local = s->adjacencyLocal[a];
-        int body = world->tetBody[t];
 
         const int *v = world->tets[t];
 
@@ -238,10 +235,10 @@ static void solve_vertex(VbdSolver *s, PhysicsWorld *world, int i, float h)
         physics_tet_shape_gradients(world, t, b);
 
         Mat3 F = physics_world_deformation(world, world->position, t);
-        Mat3 P = neohookean_stress(F, m->mu[body], m->lambda[body]);
+        Mat3 P = neohookean_stress(F, world->tetMu[t], world->tetLambda[t]);
 
         float volume = world->restVolume[t];
-        float beta = m->beta[body];
+        float beta = world->tetBeta[t];
 
         if (beta > 0.0f)
         {
@@ -252,7 +249,7 @@ static void solve_vertex(VbdSolver *s, PhysicsWorld *world, int i, float h)
                     mat3_outer(vec3_scale(vec3_sub(world->position[v[k]], s->start[v[k]]), 1.0f / h), b[k]));
 
             P = mat3_add(P, mat3_scale(
-                neohookean_stress_differential(F, velocityGradient, m->mu[body], m->lambda[body]),
+                neohookean_stress_differential(F, velocityGradient, world->tetMu[t], world->tetLambda[t]),
                 beta));
         }
 
@@ -260,8 +257,8 @@ static void solve_vertex(VbdSolver *s, PhysicsWorld *world, int i, float h)
 
         Vec3 cb = mat3_mul_vec(mat3_cofactor(F), b[local]);
 
-        Mat3 block = mat3_add(mat3_scale(mat3_identity(), m->mu[body] * vec3_dot(b[local], b[local])),
-                              mat3_scale(mat3_outer(cb, cb), m->lambda[body]));
+        Mat3 block = mat3_add(mat3_scale(mat3_identity(), world->tetMu[t] * vec3_dot(b[local], b[local])),
+                              mat3_scale(mat3_outer(cb, cb), world->tetLambda[t]));
 
         hessian = mat3_add(hessian, mat3_scale(block, volume * (1.0f + beta / h)));
     }
@@ -385,7 +382,6 @@ static void vbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
     if (!build_contact_lists(s, world))
         return;
 
-    incremental_materials(world, &s->materials);
 
     int substeps = world->settings.vbdSubsteps > 0 ? world->settings.vbdSubsteps : 1;
     float h = dt / (float)substeps;
@@ -397,6 +393,7 @@ static void vbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
         world->contacts[i].active = false;
         world->contacts[i].normalForce = 0.0f;
         world->contacts[i].slipSpeed = 0.0f;
+        world->contacts[i].frictionPower = 0.0f;
     }
 
     for (int sub = 0; sub < substeps; ++sub)
@@ -469,9 +466,17 @@ static void vbd_step(PhysicsSolver *base, PhysicsWorld *world, float dt)
                 Vec3 velocity = contact_velocity(world, s, c, h);
                 float normalSpeed = vec3_dot(velocity, c->normal);
 
+                float slip = vec3_length(vec3_madd(velocity, c->normal, -normalSpeed));
+                float normalForce = -s->stiffness[i] * gap;
+
                 c->active = true;
-                c->normalForce += -s->stiffness[i] * gap / (float)substeps;
-                c->slipSpeed += vec3_length(vec3_madd(velocity, c->normal, -normalSpeed)) / (float)substeps;
+                c->normalForce += normalForce / (float)substeps;
+                c->slipSpeed += slip / (float)substeps;
+
+                if (world->settings.friction)
+                    c->frictionPower += c->kineticFriction * normalForce * slip * slip /
+                        sqrtf(slip * slip + INCREMENTAL_FRICTION_EPSILON * INCREMENTAL_FRICTION_EPSILON) /
+                        (float)substeps;
             }
         }
     }

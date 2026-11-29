@@ -12,7 +12,8 @@
  *   in:  positions, velocities, world->contacts (candidates for the
  *        step, found by the collision module), world->drag
  *   out: new positions and velocities; for each contact, `active`,
- *        `normalForce` and `slipSpeed` over the step
+ *        `normalForce`, `slipSpeed` and `frictionPower` (the friction
+ *        work actually done, for the heat) over the step
  */
 
 typedef struct PhysicsSolver

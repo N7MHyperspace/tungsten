@@ -34,6 +34,13 @@
 /* HUD refresh period, s. */
 #define HUD_PERIOD 0.25
 
+/*
+ * Heat gun power, W. Mesh nodes here stand for ~8 kg of material, so a
+ * hand-held 2 kW gun would take minutes to show; this is an industrial
+ * burner.
+ */
+#define HEAT_GUN_POWER 50000.0f
+
 /* Browser: start without sound if audio does not run within this time. */
 #define AUDIO_START_TIMEOUT 3.0
 
@@ -84,6 +91,11 @@ typedef struct
 } App;
 
 static App app;
+
+#ifndef __EMSCRIPTEN__
+/* Capture option: heat gun at the screen centre (TUNGSTEN_HEAT=1). */
+static bool captureHeat = false;
+#endif
 
 /* ---------------------------------------------------------------- */
 /* Page status (browser overlay)                                      */
@@ -399,6 +411,7 @@ static void on_key_down(void *context, int scancode)
         case SDL_SCANCODE_2: scene_set_solver(&app.scene, PHYSICS_SOLVER_IMPLICIT); break;
         case SDL_SCANCODE_3: scene_set_solver(&app.scene, PHYSICS_SOLVER_VBD); break;
         case SDL_SCANCODE_R: scene_reset(&app.scene); break;
+        case SDL_SCANCODE_T: app.scene.showTemperature = !app.scene.showTemperature; break;
         default: break;
     }
 }
@@ -489,17 +502,29 @@ static void update_hud(double deltaTime)
 
     physics_world_energy(&app.scene.physics, &energy);
 
-    char text[256];
+    float coldest;
+    float hottest;
+
+    physics_world_temperature_range(&app.scene.physics, &coldest, &hottest);
+
+    const PhysicsThermal *th = &app.scene.physics.thermal;
+
+    char text[320];
 
     SDL_snprintf(text, sizeof(text),
-                 "%s | %.0f fps | physics step %.1f ms | energy %.0f J (kinetic %.0f, elastic %.0f)",
+                 "%s | %.0f fps | step %.1f ms | kinetic %.0f J | heat %+.1f kJ | "
+                 "max %.1f C, air %.2f C | energy books %+.1f J%s",
                  physics_solver_name(app.scene.physics.solverKind),
                  (double)app.hudFrames / app.hudTime,
                  app.scene.stepMilliseconds,
-                 (double)energy.total, (double)energy.kinetic, (double)energy.elastic);
+                 (double)energy.kinetic,
+                 (energy.heat + th->heatToWalls) / 1000.0,
+                 (double)hottest - 273.15, th->airTemperature - 273.15,
+                 energy.balance - app.scene.initialBalance,
+                 app.input.heating ? " | HEATING" : "");
 
 #ifdef __EMSCRIPTEN__
-    char script[384];
+    char script[448];
 
     SDL_snprintf(script, sizeof(script),
                  "if (window.tungsten) window.tungsten.setHud(\"%s\");", text);
@@ -530,6 +555,38 @@ static void update_running(void)
         camera_look(&app.camera, app.input.lookX, app.input.lookY);
         camera_move(&app.camera, app.input.move, (float)deltaTime,
                     app.room.min, app.room.max);
+    }
+
+    /* Heat gun follows the cursor while the key is held. */
+    bool heating = app.input.heating;
+    float heatX = app.input.mouseX;
+    float heatY = app.input.mouseY;
+
+#ifndef __EMSCRIPTEN__
+    if (captureHeat)
+    {
+        int width;
+        int height;
+
+        SDL_GetWindowSize(app.window, &width, &height);
+
+        heating = true;
+        heatX = 0.5f * (float)width;
+        heatY = 0.55f * (float)height;
+    }
+#endif
+
+    if (heating)
+    {
+        Vec3 origin;
+        Vec3 direction;
+
+        pointer_ray(heatX, heatY, &origin, &direction);
+        scene_heat(&app.scene, origin, direction, HEAT_GUN_POWER);
+    }
+    else
+    {
+        scene_heat_off(&app.scene);
     }
 
     /* Simulation: fixed steps. */
@@ -604,6 +661,12 @@ static void capture_if_requested(void)
 
         value = SDL_getenv("TUNGSTEN_CAPTURE_FRAMES");
         target = path != NULL ? (value != NULL ? SDL_atoi(value) : 300) : 0;
+
+        value = SDL_getenv("TUNGSTEN_TEMPERATURE_VIEW");
+        app.scene.showTemperature = value != NULL && SDL_atoi(value) != 0;
+
+        value = SDL_getenv("TUNGSTEN_HEAT");
+        captureHeat = value != NULL && SDL_atoi(value) != 0;
 
         value = SDL_getenv("TUNGSTEN_SOLVER");
         int solver = value != NULL ? SDL_atoi(value) : 0;

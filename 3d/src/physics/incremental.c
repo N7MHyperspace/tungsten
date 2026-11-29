@@ -1,14 +1,5 @@
 #include "physics/incremental.h"
 
-void incremental_materials(const PhysicsWorld *world, IncrementalMaterials *materials)
-{
-    for (int b = 0; b < world->bodyCount; ++b)
-    {
-        physics_world_body_lame(world, b, true, &materials->mu[b], &materials->lambda[b]);
-        materials->beta[b] = physics_body_damping(world, b);
-    }
-}
-
 float incremental_contact_stiffness(const PhysicsWorld *world, const PhysicsContact *contact, float h)
 {
     /*
