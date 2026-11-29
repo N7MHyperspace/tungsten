@@ -50,6 +50,16 @@ float physics_thermal_update_materials(PhysicsWorld *world);
  */
 void physics_thermal_step(PhysicsWorld *world, float dt, double dissipated);
 
+/*
+ * Young's modulus at temperature T relative to ambient (expansion
+ * excluded): E(T) / E(ambient). Shared with the sound model, whose
+ * frequencies scale with sqrt(E).
+ */
+float physics_thermal_modulus_factor(const PhysicsMaterial *material, float temperature, float ambient);
+
+/* Mean temperature of a body's nodes, K. */
+float physics_thermal_body_temperature(const PhysicsWorld *world, int body);
+
 /* Heat stored above ambient in the bodies and the air, J. */
 double physics_thermal_stored_heat(const PhysicsWorld *world);
 

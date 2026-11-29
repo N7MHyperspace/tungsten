@@ -15,6 +15,7 @@
 #include "platform/gl.h"
 #include "render/mesh.h"
 #include "render/renderer.h"
+#include "sound/sound_scene.h"
 #include "view/camera.h"
 #include "world/room.h"
 #include "world/scene.h"
@@ -75,6 +76,9 @@ typedef struct
     Mesh roomMesh;
     Scene scene;
     bool sceneReady;
+
+    SoundScene sound;
+    bool soundReady;
 
     Uint64 previousCounter;
     double accumulator;
@@ -304,6 +308,25 @@ static bool build_scene(void)
 }
 
 /* Ray through a window position (pixels, origin top-left). */
+/* Vibration modes of every body, the room's acoustics (wall absorption). */
+static void setup_sound(void)
+{
+    if (app.soundReady)
+        sound_scene_destroy(&app.sound);
+
+    app.soundReady = sound_scene_init(&app.sound, &app.scene.physics, app.audio.sampleRate);
+
+    const PhysicsWorld *world = &app.scene.physics;
+    float minimum[3] = {world->boundsMin.x, world->boundsMin.y, world->boundsMin.z};
+    float maximum[3] = {world->boundsMax.x, world->boundsMax.y, world->boundsMax.z};
+
+    Acoustics *acoustics = audio_lock(&app.audio);
+
+    acoustics_set_room(acoustics, minimum, maximum,
+                       physics_material_get(world->boundaryMaterial)->acousticAbsorption);
+    audio_unlock(&app.audio);
+}
+
 static void pointer_ray(float x, float y, Vec3 *origin, Vec3 *direction)
 {
     int width;
@@ -410,7 +433,12 @@ static void on_key_down(void *context, int scancode)
         case SDL_SCANCODE_1: scene_set_solver(&app.scene, PHYSICS_SOLVER_XPBD); break;
         case SDL_SCANCODE_2: scene_set_solver(&app.scene, PHYSICS_SOLVER_IMPLICIT); break;
         case SDL_SCANCODE_3: scene_set_solver(&app.scene, PHYSICS_SOLVER_VBD); break;
-        case SDL_SCANCODE_R: scene_reset(&app.scene); break;
+        case SDL_SCANCODE_R:
+            scene_reset(&app.scene);
+
+            if (app.soundReady)
+                sound_scene_rebind(&app.sound, &app.scene.physics);
+            break;
         case SDL_SCANCODE_T: app.scene.showTemperature = !app.scene.showTemperature; break;
         default: break;
     }
@@ -439,6 +467,8 @@ static bool app_init(void)
     if (!app.audioAvailable)
         SDL_Log("Audio unavailable: %s", SDL_GetError());
 
+    setup_sound();
+
     input_init(&app.input, app.window, (InputHandler){
         .context = &app,
         .pointer_down = on_pointer_down,
@@ -463,6 +493,9 @@ static bool app_init(void)
 
 static void app_shutdown(void)
 {
+    if (app.soundReady)
+        sound_scene_destroy(&app.sound);
+
     if (!app.initialized)
         return;
 
@@ -601,9 +634,23 @@ static void update_running(void)
     {
         scene_step(&app.scene, (float)FIXED_TIMESTEP);
 
+        if (app.soundReady)
+        {
+            Acoustics *acoustics = audio_lock(&app.audio);
+            sound_scene_step(&app.sound, &app.scene.physics, acoustics, (float)FIXED_TIMESTEP);
+            audio_unlock(&app.audio);
+        }
+
         app.simulationTime += FIXED_TIMESTEP;
         app.accumulator -= FIXED_TIMESTEP;
         steps++;
+    }
+
+    /* The listener is the camera. */
+    {
+        Acoustics *acoustics = audio_lock(&app.audio);
+        sound_scene_listener(acoustics, app.camera.position, camera_right(&app.camera));
+        audio_unlock(&app.audio);
     }
 
     /* Too slow for real time: drop the backlog (slow motion, no freeze). */

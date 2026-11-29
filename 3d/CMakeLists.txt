@@ -29,6 +29,15 @@ add_library(tungsten_physics STATIC
 
 target_include_directories(tungsten_physics PUBLIC src)
 
+# Sound: modal analysis of the meshes and the acoustics engine (no SDL).
+add_library(tungsten_sound STATIC
+    src/sound/modal.c
+    src/sound/acoustics.c
+    src/sound/sound_scene.c
+)
+
+target_link_libraries(tungsten_sound PUBLIC tungsten_physics)
+
 if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
     target_link_libraries(tungsten_physics PUBLIC m)
 endif()
@@ -51,7 +60,7 @@ add_executable(tungsten
 )
 
 target_include_directories(tungsten PRIVATE src)
-target_link_libraries(tungsten PRIVATE tungsten_physics)
+target_link_libraries(tungsten PRIVATE tungsten_sound tungsten_physics)
 
 if(EMSCRIPTEN)
 
@@ -136,4 +145,9 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(thermal_test PRIVATE tungsten_physics)
 
     add_test(NAME thermal COMMAND thermal_test)
+
+    add_executable(sound_test tests/sound_test.c)
+    target_link_libraries(sound_test PRIVATE tungsten_sound tungsten_physics)
+
+    add_test(NAME sound COMMAND sound_test)
 endif()

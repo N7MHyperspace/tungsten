@@ -295,6 +295,16 @@ int physics_world_add_box(
         world->restVolumeReference[e] = volume;
         world->tetBody[e] = body;
 
+        /*
+         * Set by the material update at the start of every step; the
+         * update first measures the elastic energy with the previous
+         * values, so they must not be left uninitialized (zero energy
+         * at rest either way).
+         */
+        world->tetMu[e] = 0.0f;
+        world->tetLambda[e] = 0.0f;
+        world->tetBeta[e] = 0.0f;
+
         /* Lumped mass: a quarter of the element's mass to each node. */
         float quarter = 0.25f * material->density * volume;
 

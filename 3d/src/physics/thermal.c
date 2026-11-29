@@ -37,7 +37,7 @@ void physics_thermal_add_body(PhysicsWorld *world, int body)
 }
 
 /* Young's modulus factor at temperature T (relative to ambient). */
-static float modulus_factor(const PhysicsMaterial *m, float temperature, float ambient)
+float physics_thermal_modulus_factor(const PhysicsMaterial *m, float temperature, float ambient)
 {
     float factor = 1.0f + m->modulusTemperatureCoefficient * (temperature - ambient);
 
@@ -120,7 +120,7 @@ float physics_thermal_update_materials(PhysicsWorld *world)
             world->restVolume[t] = world->restVolumeReference[t] * scale * scale * scale;
 
             /* Temperature-dependent modulus and damping. */
-            float e = limitedModulus * modulus_factor(&material, temperature, ambient);
+            float e = limitedModulus * physics_thermal_modulus_factor(&material, temperature, ambient);
 
             world->tetMu[t] = e / (2.0f * (1.0f + poisson));
             world->tetLambda[t] = e * poisson / ((1.0f + poisson) * (1.0f - 2.0f * poisson));
@@ -513,4 +513,15 @@ double physics_thermal_stored_heat(const PhysicsWorld *world)
         heat += (double)world->heatCapacity[i] * (world->temperature[i] - th->ambient);
 
     return heat;
+}
+
+float physics_thermal_body_temperature(const PhysicsWorld *world, int body)
+{
+    const PhysicsBody *b = &world->bodies[body];
+    double sum = 0.0;
+
+    for (int i = b->firstNode; i < b->firstNode + b->nodeCount; ++i)
+        sum += world->temperature[i];
+
+    return (float)(sum / (b->nodeCount > 0 ? b->nodeCount : 1));
 }

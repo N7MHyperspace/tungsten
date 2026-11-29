@@ -5,12 +5,14 @@ with Emscripten, rendered with WebGL2 through SDL2. The goal is soft bodies
 simulated by a custom physics library, thermal energy that changes their
 mechanical properties, and sound that comes directly from the physics.
 
-> **Status: phase 3 of 4.** A custom soft-body physics library with three
+> **Status: phase 4 of 4.** A custom soft-body physics library with three
 > interchangeable solvers runs the scene: six boxes of real materials fall,
 > collide, stack and can be dragged with a spring. Every body carries heat:
 > friction, damping and impacts warm it, heat conducts through bodies and
-> contacts, and temperature changes the materials. Physics-coupled sound
-> (phase 4) comes next.
+> contacts, and temperature changes the materials. Every body sounds: its
+> vibration modes come from its own mesh and material, the solver's
+> impacts and contacts drive them, and the sound reaches you through the
+> room's air, from where the object is relative to the camera.
 > The 2D version lives in [`../2d`](../2d/README.md).
 
 ---
@@ -58,8 +60,9 @@ drifted from its value at the last reset. It stays at zero.
 
 ### Tests and captures
 
-The native build includes unit tests (camera, and the physics library for
-every solver):
+The native build includes unit tests (camera, the physics library for
+every solver, heat, and sound; `sound_test` prints a verdict for each of
+the phase 4 hypotheses below):
 
 ```bash
 cmake -S . -B build && cmake --build build && ctest --test-dir build
@@ -119,7 +122,10 @@ flowchart TB
     APP --> CAMERA["view/camera<br/>yaw · pitch · bounded moves · rays"]
     APP --> ROOM["world/room<br/>closed volume"]
     APP --> RENDER["render/renderer<br/>lit shader · grid"]
-    APP --> AUDIO["audio<br/>device · readiness · pause"]
+    APP --> AUDIO["audio<br/>device · readiness · pause<br/>compressor · limiter"]
+    APP --> SOUND["sound<br/>modal analysis · bridge · acoustics"]
+    SOUND --> PHYS
+    AUDIO --> SOUND
     APP --> SCENE["world/scene<br/>soft bodies · drag · surface mesh"]
     SCENE --> PHYS["physics library<br/>(see below)"]
     SCENE --> MESH
@@ -152,7 +158,8 @@ flowchart TB
 | `input/` | SDL events → looking, movement, pointer callbacks for dragging |
 | `world/` | The closed room, and the scene: soft bodies, drag spring, per-frame surface mesh |
 | `physics/` | The physics library and its thermal model (next sections) |
-| `audio/` | Audio device, "is audio actually running", pause |
+| `sound/` | Modal analysis of each body's mesh, the physics → sound bridge, the acoustics engine (modes, contacts, room, ears); no SDL |
+| `audio/` | Audio device, "is audio actually running", pause; renders the acoustics engine with a compressor and limiter |
 | `app/` | Lifecycle, start gate, visibility, frame loop |
 
 The modules communicate through plain values and small callback interfaces,
@@ -396,6 +403,91 @@ air, with its own heat capacity, loses heat to the walls.
 
 ---
 
+## Sound
+
+```mermaid
+flowchart LR
+    MESH["body mesh +<br/>true material"] --> MODAL["modal analysis<br/>K φ = ω² M φ<br/>(once, at load)"]
+    SOLVER["solver step<br/>contacts · velocities"] --> BRIDGE["sound_scene<br/>per physics step"]
+    THERMAL["temperatures"] --> BRIDGE
+    MODAL --> BRIDGE
+    BRIDGE -->|"bodies: f(T), damping(T), radiation"| ENGINE["acoustics<br/>48 kHz"]
+    BRIDGE -->|"impacts: impulse on the modes"| ENGINE
+    BRIDGE -->|"contacts: Hertz spring, friction, texture"| ENGINE
+    CAMERA["camera"] -->|"listener: ears, right axis"| ENGINE
+    ENGINE --> ROOMAIR["air: 343 m/s, 1/r,<br/>6 wall images, ITD + head shadow"]
+    ROOMAIR --> OUT["compressor · limiter · speakers"]
+```
+
+- **Why separate modes.** The solver cannot sing: it steps at 60 Hz
+  (nothing above 30 Hz) and runs stiff materials softer than real. Each
+  body therefore gets a linear vibration model of **its own tetrahedral
+  mesh with the true material**: the stiffness matrix of linear elasticity
+  (the Neo-Hookean tangent at rest), the lumped masses, and the generalized
+  eigenproblem solved densely once at load (Householder + QL). The six
+  rigid modes are dropped; up to 24 elastic modes below 16 kHz are kept.
+  Mode shapes rotate with the body (rotation from shape matching).
+- **Impacts.** A contact pair closing faster than 0.3 m/s is an impact. Its
+  impulse is measured from the body's own momentum change, m (Δv − g dt),
+  over three steps. That is exact whatever contact model the solver uses.
+  The impulse is shared among the pair's contact points by force and
+  projected on each mode's shape there along the normal. The real Hertz
+  contact duration filters it, so stiff pairs excite high modes and soft
+  ones only low modes. A rigid-body acceleration pulse is added.
+- **Persistent contacts** become one acoustic contact per touching pair: a
+  Hertz spring between the two bodies' modes (vibration passes from body to
+  body), energy lost into the concrete walls, a Stribeck friction law driven
+  by the solver's normal force and slip speed, roughness texture noise and
+  diffuse high-frequency vibration (statistical energy analysis). Slip below
+  2 cm/s counts as resting.
+- **Temperature** changes pitch through the same law as the solver's
+  stiffness, f ∝ √E(T), and the damping through the loss factor's law.
+- **Room and listener.** Each body radiates with its modes' radiation
+  efficiency. The sound travels at 343 m/s, falls off as 1/r, and reflects
+  on the six faces of the room (first-order image sources, concrete
+  absorption). It reaches two ears 18 cm apart on the camera's right axis,
+  each with its own delay, plus a simple head shadow. Moving the camera or
+  the objects changes where the sound comes from.
+
+### Hypotheses and results (`tests/sound_test.c`)
+
+Written before the implementation, then measured:
+
+| # | Hypothesis | Measured | Verdict |
+|---|---|---|---|
+| H1 | The solver's own motion cannot provide sound: too slow and too soft | Physics Nyquist 30 Hz; lowest modes with the true material: steel 2614 Hz, wood 2046 Hz, rubber 46 Hz (XPBD's capped stiffness would put steel at 99 Hz) | confirmed |
+| H2 | 20 cm linear tets make modes 20–60% too high | 1.4 m steel bar, first bending mode against beam theory (529 Hz): **+43%** on the 20 cm game mesh, −2% on a 7 cm mesh | confirmed |
+| H3 | Onsets quantized to the 60 Hz step (≤ 16.7 ms) | XPBD and VBD 17.3 ms **early** (contact is detected at the start of the step, ahead of touch); implicit 0.5 ms | confirmed (one step, but early rather than late) |
+| H4 | No false impacts once resting | XPBD 0, VBD 0; implicit **11**: the energy-momentum solver keeps a steel block rocking on its corners for seconds (about 20–40 J of motion at 4–5 s), and those are real re-strikes | refuted for the implicit solver (physics, not the bridge) |
+| H5 | No phantom scraping at rest | XPBD and VBD silent (−726 and −487 dB); implicit −51 dB below the impact with 106 sliding steps, the same rocking | refuted for the implicit solver |
+| H6 | +100 K: rubber pitch +16%, steel −1.3% | rubber +15.8%, steel −1.3% | confirmed |
+| H7 | The solver barely changes the sound (within 30%) | impulse within **22%**; but peak pressure differs by **109%**: each solver spreads the impact over different contact points and steps, which excites the modes differently | half: impulses agree, the excitation pattern does not |
+| H8 | Sound < 30% of a core in WebAssembly; modal analysis < 1 s | **21%** of one core (wasm, node); 9% native. Modal analysis of the 6 bodies (144 modes) **1.2 s** in wasm, 0.6 s native | half: run time yes, load time no |
+
+### Honest limitations
+
+- **Absolute pitch is approximate.** Linear tetrahedra at 20 cm are too
+  stiff in bending: low modes are about 40% sharp, and the meshes resolve
+  nothing realistic above a few kHz (higher detail is the statistical
+  diffuse noise, not modes).
+- **Modes are linear around the rest shape.** They rotate with the body
+  but don't change when it is strongly deformed (squashed rubber).
+- **Timing:** onsets are quantized to the 60 Hz physics step (up to
+  ~17 ms, below what most people notice).
+- **The sound depends on the solver's contact pattern.** For the same drop
+  the impulse agrees within 22%, but loudness and timbre differ by up to
+  about 2×. The implicit solver keeps resting steel rocking and clicking
+  for seconds, because it hardly dissipates.
+- **Load time:** 1.2 s of modal analysis when the page starts (dense
+  eigensolver, O(n³)). Reset (R) reuses the modes, so it is instant.
+- **Room acoustics** are first-order reflections only (no late reverb); the
+  head model is ears 18 cm apart with a level shadow, not an HRTF.
+- **Very loud by nature:** a 0.5 t steel block dropped 1 m peaks near
+  580 Pa (149 dB) at 4 m. Realistic in magnitude; the compressor and
+  limiter keep it listenable.
+
+---
+
 ## Roadmap
 
 | Phase | Content | Status |
@@ -403,4 +495,4 @@ air, with its own heat capacity, loses heat to the walls.
 | 1 | Repository split (2d/ and 3d/), WebGL2 renderer, room, camera, start gate, tab pause | **done** |
 | 2 | Custom soft-body physics library: tetrahedral FEM bodies, three interchangeable solvers behind one interface (XPBD, energy-momentum, Vertex Block Descent), collisions with the room and between bodies, left-drag spring, energy and momentum tests | **done** |
 | 3 | Thermal energy in every volume: heat from friction, damping and impacts with exact energy books; conduction inside and between bodies, into the walls; convection and radiation; expansion, temperature-dependent stiffness and damping, glass transition; heat gun and temperature view | **done** |
-| 4 | Audio from the physics itself: vibration modes computed from each body's own tetrahedral mesh (stiffness and mass, so temperature changes the pitch), driven directly by the solver's contact forces, impacts and friction; vibration passing between touching bodies; sound travelling through the room's air with wall reflections to the listener at the camera | next |
+| 4 | Audio from the physics itself: vibration modes computed from each body's own tetrahedral mesh (stiffness and mass, so temperature changes the pitch), driven directly by the solver's contact forces, impacts and friction; vibration passing between touching bodies; sound travelling through the room's air with wall reflections to the listener at the camera | **done** |
